@@ -526,3 +526,315 @@ class ConcurrentJobClaimTests(TransactionTestCase):
         self.assertEqual(len(errors), 0, f"Thread errors: {errors}")
         self.assertEqual(len(claimed), 2, "Both workers should have claimed a job")
         self.assertNotEqual(claimed[0], claimed[1], "Workers must not claim the same job")
+
+
+class MetadataAutofillTests(TestCase):
+    """Test MetadataSuggestion model, endpoints, evidence extraction, and adapter."""
+
+    def setUp(self):
+        from rest_framework.test import APIClient
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            username="autofill_tester",
+            email="autofill@example.com",
+            first_name="Auto",
+            last_name="Fill",
+            password="testpassword123",
+        )
+        self.dataset = Dataset.objects.create(
+            title="Seismic Activity Patterns",
+            owner=self.user,
+        )
+        self.so = StoredObject.objects.create(
+            dataset=self.dataset,
+            storage_key="objects/test/seismic.csv",
+            original_filename="seismic.csv",
+            file_type="csv",
+            file_size=1024,
+            checksum_sha256="1" * 64,
+            uploaded_by=self.user,
+        )
+
+    def test_metadata_suggestion_model_creation(self):
+        from apps.ai_integration.models import MetadataSuggestion
+
+        sugg = MetadataSuggestion.objects.create(
+            dataset=self.dataset,
+            stored_object=self.so,
+            field_name="title",
+            suggested_value="High-Precision Seismic Measurements in Rift Valley",
+            source=MetadataSuggestion.Source.AI,
+            status=MetadataSuggestion.Status.PENDING,
+            evidence="Header columns: timestamp, magnitude, depth",
+        )
+        self.assertEqual(sugg.status, MetadataSuggestion.Status.PENDING)
+        self.assertEqual(sugg.field_name, "title")
+
+    def test_metadata_suggestions_get_and_patch_endpoints(self):
+        from apps.ai_integration.models import MetadataSuggestion
+
+        MetadataSuggestion.objects.create(
+            dataset=self.dataset,
+            stored_object=self.so,
+            field_name="title",
+            suggested_value="Seismic Monitoring in Ethiopia",
+            source=MetadataSuggestion.Source.AI,
+            status=MetadataSuggestion.Status.PENDING,
+        )
+        MetadataSuggestion.objects.create(
+            dataset=self.dataset,
+            stored_object=self.so,
+            field_name="keywords",
+            suggested_value=["geology", "earthquake", "rift-valley"],
+            source=MetadataSuggestion.Source.AI,
+            status=MetadataSuggestion.Status.PENDING,
+        )
+
+        # GET suggestions
+        url = f"/api/datasets/{self.dataset.id}/metadata-suggestions/"
+        resp = self.client.get(url)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data["status"], "done")
+        self.assertEqual(len(resp.data["suggestions"]), 2)
+
+        # PATCH decision (accept)
+        patch_url = f"/api/datasets/{self.dataset.id}/metadata-suggestions/title/"
+        patch_resp = self.client.patch(patch_url, {"action": "accept"}, format="json")
+        self.assertEqual(patch_resp.status_code, 200)
+        self.assertEqual(patch_resp.data["status"], "accepted")
+
+    def test_evidence_builder_tabular(self):
+        import tempfile
+        from ai_worker.extractors.evidence import build_evidence
+
+        with tempfile.NamedTemporaryFile("w+", suffix=".csv", delete=False) as f:
+            f.write("id,magnitude,depth_km,location\n1,4.2,10.5,Afar\n2,3.8,12.0,Hawassa\n")
+            f.flush()
+            temp_path = f.name
+
+        try:
+            ev = build_evidence(temp_path, "seismic.csv", level="A")
+            self.assertEqual(ev["level"], "A")
+            self.assertEqual(ev["file"], "seismic.csv")
+            self.assertIn("column_names", ev)
+            self.assertIn("magnitude", ev["column_names"])
+            self.assertIn("depth_km", ev["column_names"])
+            self.assertIn("sample_rows", ev)
+        finally:
+            import os
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
+    def test_ollama_adapter_fallback_on_failure(self):
+        from ai_worker.llm.adapter import OllamaAdapter
+
+        # Target an invalid port so network request fails and retries
+        adapter = OllamaAdapter(base_url="http://127.0.0.1:9999")
+        res = adapter.generate_metadata_suggestions(
+            evidence={"filename": "test_dataset.csv", "columns": ["col_a", "col_b"]},
+            fallback_title="Fallback Seismic Data",
+        )
+        self.assertEqual(res["title"], "Fallback Seismic Data")
+        self.assertEqual(res["description"], "")
+        self.assertEqual(res["keywords"], [])
+
+
+class MetadataAutofillExtensionTests(TestCase):
+    def test_data_format_mappings(self):
+        from ai_worker.extractors.evidence import detect_data_formats, map_file_to_data_format
+
+        # Individual mappings
+        self.assertEqual(map_file_to_data_format("data.csv"), "CSV")
+        self.assertEqual(map_file_to_data_format("data.tsv"), "TSV / Tab-separated values")
+        self.assertEqual(map_file_to_data_format("data.xlsx"), "Excel (.xlsx, .xls)")
+        self.assertEqual(map_file_to_data_format("data.xls"), "Excel (.xlsx, .xls)")
+        self.assertEqual(map_file_to_data_format("payload.json"), "JSON")
+        self.assertEqual(map_file_to_data_format("report.pdf"), "PDF / Document files")
+        self.assertEqual(map_file_to_data_format("paper.docx"), "PDF / Document files")
+        self.assertEqual(map_file_to_data_format("notes.txt"), "Plain text / Markdown")
+        self.assertEqual(map_file_to_data_format("README.md"), "Plain text / Markdown")
+        self.assertEqual(map_file_to_data_format("archive.zip"), "ZIP / Compressed archives")
+        self.assertEqual(map_file_to_data_format("photo.png"), "Images (JPEG, PNG, TIFF, etc.)")
+        self.assertEqual(map_file_to_data_format("image.jpg"), "Images (JPEG, PNG, TIFF, etc.)")
+
+        # Multi-file proposal detection
+        files = ["visits.csv", "summary.xlsx", "report.pdf", "notes.txt", "archive.zip"]
+        formats, evidence = detect_data_formats(files)
+        self.assertIn("CSV", formats)
+        self.assertIn("Excel (.xlsx, .xls)", formats)
+        self.assertIn("PDF / Document files", formats)
+        self.assertIn("Plain text / Markdown", formats)
+        self.assertIn("ZIP / Compressed archives", formats)
+        self.assertIn("visits.csv", evidence["CSV"])
+
+    def test_dataset_characteristics_detection(self):
+        from ai_worker.extractors.evidence import detect_dataset_characteristics
+
+        # Level A -> Tabular
+        chars_a, ev_a = detect_dataset_characteristics(level="A", filenames=["data.csv"], column_names=["id", "name"])
+        self.assertIn("Tabular", chars_a)
+
+        # Level B1 -> Textual
+        chars_b, ev_b = detect_dataset_characteristics(level="B1", filenames=["paper.pdf"], column_names=[])
+        self.assertIn("Textual", chars_b)
+
+        # Time-Series: date column and numeric column
+        chars_ts, ev_ts = detect_dataset_characteristics(
+            level="A",
+            filenames=["climate.csv"],
+            column_names=["record_date", "temperature_c"],
+            has_date_col=True,
+            has_numeric_col=True,
+        )
+        self.assertIn("Tabular", chars_ts)
+        self.assertIn("Time-Series", chars_ts)
+
+        # Spatial / GIS: latitude / longitude or geojson
+        chars_gis, ev_gis = detect_dataset_characteristics(
+            level="A",
+            filenames=["locations.csv"],
+            column_names=["station_id", "latitude", "longitude", "elevation"],
+        )
+        self.assertIn("Spatial / GIS", chars_gis)
+
+        # Image format
+        chars_img, ev_img = detect_dataset_characteristics(
+            level="C",
+            filenames=["xray1.png", "xray2.jpg"],
+            column_names=[],
+        )
+        self.assertIn("Image", chars_img)
+
+    def test_temporal_coverage_extraction_over_90_percent_threshold(self):
+        from ai_worker.extractors.evidence import extract_temporal_coverage
+
+        # >90% parse successfully -> coverage string returned
+        rows_valid = [
+            {"visit_date": "2024-01-15", "count": 10},
+            {"visit_date": "2024-02-20", "count": 15},
+            {"visit_date": "2024-03-25", "count": 20},
+            {"visit_date": "2024-04-30", "count": 25},
+            {"visit_date": "2024-05-10", "count": 30},
+            {"visit_date": "2024-06-15", "count": 35},
+            {"visit_date": "2024-07-20", "count": 40},
+            {"visit_date": "2024-08-25", "count": 45},
+            {"visit_date": "2024-09-30", "count": 50},
+            {"visit_date": "2024-10-05", "count": 55},
+        ]
+        coverage, evidence = extract_temporal_coverage(["visit_date", "count"], rows_valid)
+        self.assertIsNotNone(coverage)
+        self.assertEqual(coverage, "2024-01-15 to 2024-10-05")
+        self.assertIn("visit_date", evidence)
+        self.assertIn("100% valid dates", evidence)
+
+        # <90% parse (e.g. 5 out of 10) -> returns None, None
+        rows_mixed = [
+            {"visit_date": "2024-01-15"},
+            {"visit_date": "not-a-date"},
+            {"visit_date": "2024-02-20"},
+            {"visit_date": "unknown"},
+            {"visit_date": "2024-03-25"},
+            {"visit_date": "invalid"},
+            {"visit_date": "2024-04-30"},
+            {"visit_date": "none"},
+            {"visit_date": "2024-05-10"},
+            {"visit_date": "pending"},
+        ]
+        coverage_fail, evidence_fail = extract_temporal_coverage(["visit_date"], rows_mixed)
+        self.assertIsNone(coverage_fail)
+        self.assertIsNone(evidence_fail)
+
+        # 4-digit year format
+        rows_years = [{"year": "2018"}, {"year": "2021"}, {"year": "2023"}]
+        coverage_years, _ = extract_temporal_coverage(["year"], rows_years)
+        self.assertEqual(coverage_years, "2018 - 2023")
+
+    def test_geographic_coverage_extraction(self):
+        from ai_worker.extractors.evidence import extract_geographic_coverage
+
+        rows = [
+            {"district": "Bole", "value": 1},
+            {"district": "Kirkos", "value": 2},
+            {"district": "Yeka", "value": 3},
+            {"district": "Bole", "value": 4},  # duplicate
+            {"district": "Nifas Silk", "value": 5},
+            {"district": "Akaki Kaliti", "value": 6},
+        ]
+        coverage, evidence = extract_geographic_coverage(["district", "value"], rows)
+        self.assertIsNotNone(coverage)
+        self.assertEqual(coverage, "Bole, Kirkos, Yeka, Nifas Silk, Akaki Kaliti")
+        self.assertIn("from column 'district'", evidence)
+        self.assertIn("5 distinct values", evidence)
+
+    def test_sensitive_columns_detection(self):
+        from ai_worker.extractors.evidence import detect_sensitive_columns
+
+        cols = ["visit_id", "patient_id", "full_name", "phone_number", "diagnosis"]
+        sensitive, hint = detect_sensitive_columns(cols)
+        self.assertIn("patient_id", sensitive)
+        self.assertIn("full_name", sensitive)
+        self.assertIn("phone_number", sensitive)
+        self.assertNotIn("diagnosis", sensitive)
+        self.assertIsNotNone(hint)
+        self.assertIn("personal/identifying data", hint)
+
+    def test_clinic_visits_2025_xlsx_fixture_never_mentions_patient(self):
+        """Verify negative constraint: for clinic_visits_2025.xlsx, 'patient' NEVER appears."""
+        import json
+        from ai_worker.llm.adapter import OllamaAdapter
+
+        clinic_columns = [
+            "visit_id",
+            "clinic_name",
+            "district",
+            "visit_date",
+            "age_group",
+            "diagnosis_category",
+            "treatment_days",
+        ]
+        evidence = {
+            "file": "clinic_visits_2025.xlsx",
+            "column_names": clinic_columns,
+            "sample_rows": [
+                {
+                    "visit_id": "V001",
+                    "clinic_name": "Health Center A",
+                    "district": "Bole",
+                    "visit_date": "2025-01-10",
+                    "age_group": "18-35",
+                    "diagnosis_category": "Respiratory",
+                    "treatment_days": 5,
+                }
+            ],
+        }
+
+        adapter = OllamaAdapter()
+
+        # Test _sanitize_output directly with an output that deliberately hallucinated "patient"
+        hallucinated_output = {
+            "title": "Patient Visits and Clinical Diagnoses 2025",
+            "description": "A comprehensive collection of patient identifiers and patient clinical visits across clinics.",
+            "keywords": ["patient records", "2025", "treatment_days", "healthcare"],
+            "instances_represent": "Each row represents a patient receiving medical care at a clinic.",
+            "data_collection": "Recorded during patient intake at participating clinics.",
+            "preprocessing": "patient identifiers removed.",
+            "category": "Health",
+            "academic_subject": "Public Health",
+            "evidence": {
+                "title": "from patient records in clinic_visits_2025.xlsx",
+                "description": "summarized from patient visits",
+            },
+        }
+
+        sanitized = adapter._sanitize_output(hallucinated_output, evidence)
+
+        # Convert entire output structure to lowercase string to check every single field
+        full_output_str = json.dumps(sanitized).lower()
+
+        # 'patient' must NEVER appear
+        self.assertNotIn("patient", full_output_str)
+
+        # 4-digit year '2025' and raw column 'treatment_days' must be stripped from keywords
+        self.assertNotIn("2025", sanitized["keywords"])
+        self.assertNotIn("treatment_days", sanitized["keywords"])
+
