@@ -10,11 +10,17 @@ from rest_framework.permissions import AllowAny
 from apps.datasets.models import StoredObject, DatasetFile, DatasetProposalFile, DatasetReleaseFile
 from apps.datasets.services.storage import presigned_download_url
 from apps.datasets.v2_views import _can_read_dataset
-from apps.ai_integration.models import AnalysisJob, FileAnalysis
+from apps.ai_integration.models import AnalysisJob, FileAnalysis, MetadataSuggestion
 from apps.ai_integration.permissions import IsWorkerAuthenticated
 from apps.ai_integration.throttling import WorkerRateThrottle
 from apps.ai_integration.serializers import AnalysisResultInputSerializer
 from apps.ai_integration.services.job_service import claim_next_job, complete_job
+from apps.ai_integration.services.suggestion_service import (
+    enqueue_metadata_suggestion_job,
+    get_suggestions,
+    decide_suggestion,
+    _resolve_target_entities,
+)
 
 
 def _adjust_worker_url(file_url: str) -> str:
@@ -196,3 +202,98 @@ class FileAnalysisDetailView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+class MetadataSuggestionsView(APIView):
+    """Retrieve or trigger metadata suggestions for a dataset or proposal."""
+    permission_classes = [AllowAny]
+
+    def post(self, request, target_id):
+        dataset, proposal, stored_object = _resolve_target_entities(target_id)
+        if not stored_object:
+            return Response(
+                {"detail": "Target dataset or proposal has no uploaded files.", "status": "empty"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Start the background suggestion pipeline
+        enqueue_metadata_suggestion_job(target_id, user=request.user)
+        return Response(
+            {
+                "status": "processing",
+                "message": "Metadata suggestion job started in the background.",
+                "target_id": str(target_id),
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+    def get(self, request, target_id):
+        suggestions = get_suggestions(target_id)
+        if not suggestions:
+            # Check if target exists
+            dataset, proposal, stored_object = _resolve_target_entities(target_id)
+            if not stored_object:
+                return Response(
+                    {"status": "empty", "suggestions": []},
+                    status=status.HTTP_200_OK,
+                )
+            return Response(
+                {"status": "processing", "suggestions": []},
+                status=status.HTTP_200_OK,
+            )
+
+        results = []
+        for s in suggestions:
+            results.append({
+                "id": str(s.id),
+                "field": s.field_name,
+                "field_name": s.field_name,
+                "value": s.suggested_value,
+                "suggested_value": s.suggested_value,
+                "source": s.source,
+                "evidence": s.evidence,
+                "status": s.status,
+                "created_at": s.created_at.isoformat() if s.created_at else None,
+            })
+
+        return Response(
+            {"status": "done", "suggestions": results},
+            status=status.HTTP_200_OK,
+        )
+
+
+class MetadataSuggestionDecisionView(APIView):
+    """Accept, edit, or reject a metadata suggestion."""
+    permission_classes = [AllowAny]
+
+    def patch(self, request, target_id, field_name):
+        action = request.data.get("action", "accept")
+        edited_value = request.data.get("value")
+
+        try:
+            suggestion = decide_suggestion(
+                target_id=target_id,
+                field_or_id=field_name,
+                action=action,
+                user=request.user,
+                edited_value=edited_value,
+            )
+        except ValueError as err:
+            return Response({"detail": str(err)}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not suggestion:
+            return Response(
+                {"detail": f"Suggestion '{field_name}' not found for target '{target_id}'."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        return Response(
+            {
+                "id": str(suggestion.id),
+                "field": suggestion.field_name,
+                "status": suggestion.status,
+                "value": suggestion.suggested_value,
+            },
+            status=status.HTTP_200_OK,
+        )
+
