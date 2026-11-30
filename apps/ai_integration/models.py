@@ -1,4 +1,5 @@
 import uuid
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
@@ -96,3 +97,68 @@ class FileAnalysis(models.Model):
 
     def __str__(self):
         return f"FileAnalysis(stored_object={self.stored_object_id}, level={self.level}, status={self.status})"
+
+
+class MetadataSuggestion(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        ACCEPTED = "accepted", "Accepted"
+        EDITED = "edited", "Edited"
+        REJECTED = "rejected", "Rejected"
+
+    class Source(models.TextChoices):
+        AI = "ai", "AI"
+        RULE = "rule", "Rule"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    dataset = models.ForeignKey(
+        "datasets.Dataset",
+        on_delete=models.CASCADE,
+        related_name="metadata_suggestions",
+        null=True,
+        blank=True,
+    )
+    proposal = models.ForeignKey(
+        "datasets.DatasetProposal",
+        on_delete=models.CASCADE,
+        related_name="metadata_suggestions",
+        null=True,
+        blank=True,
+    )
+    stored_object = models.ForeignKey(
+        "datasets.StoredObject",
+        on_delete=models.CASCADE,
+        related_name="metadata_suggestions",
+        null=True,
+        blank=True,
+    )
+    field_name = models.CharField(max_length=64, db_index=True)
+    suggested_value = models.JSONField(default=dict, blank=True)
+    source = models.CharField(max_length=32, choices=Source.choices, default=Source.AI)
+    evidence = models.TextField(blank=True, default="")
+    status = models.CharField(
+        max_length=32,
+        choices=Status.choices,
+        default=Status.PENDING,
+        db_index=True,
+    )
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="decided_metadata_suggestions",
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["created_at"]
+        verbose_name = "Metadata suggestion"
+        verbose_name_plural = "Metadata suggestions"
+
+    def __str__(self):
+        target = self.dataset_id or self.proposal_id or self.stored_object_id
+        return f"MetadataSuggestion({self.field_name}, target={target}, status={self.status})"
+
