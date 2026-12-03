@@ -5,7 +5,7 @@ import uuid
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from apps.accounts.permissions import IsReviewerOrAdmin
@@ -612,6 +612,15 @@ def release_file_download_view(request, dataset_id, release_id, logical_file_id)
         pk=release_id, dataset=dataset,
         status__in=[DatasetRelease.Status.PUBLISHED, DatasetRelease.Status.WITHDRAWN],
     )
+    from apps.sharing.views import _ensure_license_acceptance, _license_log_extra
+    from apps.accounts.models import ActivityLog
+
+    license_error = _ensure_license_acceptance(
+        request, dataset, release=release, context="download",
+    )
+    if license_error is not None:
+        return license_error
+
     entry = release.files.select_related("stored_object").filter(
         logical_file_id=logical_file_id
     ).first()
@@ -628,6 +637,16 @@ def release_file_download_view(request, dataset_id, release_id, logical_file_id)
         return Response({"detail": "The release file is unavailable or failed integrity verification."}, status=503)
     except Exception:
         return Response({"detail": "The release file is temporarily unavailable."}, status=503)
+    license_extra, _ = _license_log_extra(
+        dataset, release=release, release_version=release.version, logical_file_id=str(logical_file_id),
+    )
+    ActivityLog.objects.create(
+        user=request.user,
+        action="release_file_downloaded",
+        target_object=f"DatasetRelease:{release.id}",
+        ip_address=request.META.get("REMOTE_ADDR", "unknown"),
+        extra=license_extra,
+    )
     return FileResponse(
         verified_file,
         as_attachment=True,
@@ -672,3 +691,112 @@ def pid_metadata_view(request, dataset_id, identifier_id):
         "registered": identifier.registration_status == ResourceIdentifier.RegistrationStatus.REGISTERED,
         "attributes": attributes,
     })
+
+
+def _can_read_citation(user, dataset):
+    if dataset.visibility == Dataset.Visibility.PUBLIC and dataset.status == Dataset.Status.PUBLISHED and not dataset.is_archived:
+        return True
+    if not user or not user.is_authenticated:
+        return False
+    return _can_read_dataset(user, dataset)
+
+
+def _resolve_citation_release(dataset, release_id=None):
+    if release_id:
+        return get_object_or_404(DatasetRelease, pk=release_id, dataset=dataset)
+    return None
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def dataset_citation_view(request, dataset_id):
+    """Return formatted citations (APA, IEEE, BibTeX, RIS) and license credit info."""
+    from apps.datasets.services.citation import build_dataset_citation
+
+    dataset = get_object_or_404(Dataset, pk=dataset_id, is_active=True)
+    if not _can_read_citation(request.user, dataset):
+        return Response({"detail": "Not found."}, status=404)
+
+    release = _resolve_citation_release(dataset, request.query_params.get("release_id"))
+    payload = build_dataset_citation(dataset, release=release)
+    return Response(payload)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def dataset_citation_export_log_view(request, dataset_id):
+    """Log a citation copy/export event in ActivityLog."""
+    from apps.accounts.models import ActivityLog
+    from apps.datasets.services.citation import build_dataset_citation
+
+    dataset = get_object_or_404(Dataset, pk=dataset_id, is_active=True)
+    if not _can_read_citation(request.user, dataset):
+        return Response({"detail": "Not found."}, status=404)
+
+    body = request.data if isinstance(request.data, dict) else {}
+    release = _resolve_citation_release(dataset, body.get("release_id"))
+    fmt = (body.get("format") or "apa").strip().lower()
+    payload = build_dataset_citation(dataset, release=release)
+
+    if request.user and request.user.is_authenticated:
+        target = f"DatasetRelease:{payload['release_id']}" if payload["release_id"] else f"Dataset:{dataset.id}"
+        ActivityLog.objects.create(
+            user=request.user,
+            action="citation_exported",
+            target_object=target,
+            ip_address=request.META.get("REMOTE_ADDR", "unknown"),
+            extra={
+                "format": fmt,
+                "release_version": payload["version"],
+                "identifier": payload["identifier"],
+                "identifier_type": payload["identifier_type"],
+                "license_key": payload["license"]["key"],
+                "license_name": payload["license"]["name"],
+            },
+        )
+
+    return Response({
+        "logged": True,
+        "format": fmt,
+        "release_id": payload["release_id"],
+        "version": payload["version"],
+    })
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def dataset_citation_download_view(request, dataset_id):
+    """Download a citation file (txt, bibtex, ris, apa, ieee) and log the export."""
+    from django.http import HttpResponse
+    from apps.accounts.models import ActivityLog
+    from apps.datasets.services.citation import build_dataset_citation, render_citation_export
+
+    dataset = get_object_or_404(Dataset, pk=dataset_id, is_active=True)
+    if not _can_read_citation(request.user, dataset):
+        return Response({"detail": "Not found."}, status=404)
+
+    release = _resolve_citation_release(dataset, request.query_params.get("release_id"))
+    fmt = (request.query_params.get("format") or "txt").strip().lower()
+    payload = build_dataset_citation(dataset, release=release)
+    content, filename, content_type = render_citation_export(payload, fmt)
+
+    if request.user and request.user.is_authenticated:
+        target = f"DatasetRelease:{payload['release_id']}" if payload["release_id"] else f"Dataset:{dataset.id}"
+        ActivityLog.objects.create(
+            user=request.user,
+            action="citation_exported",
+            target_object=target,
+            ip_address=request.META.get("REMOTE_ADDR", "unknown"),
+            extra={
+                "format": fmt,
+                "release_version": payload["version"],
+                "identifier": payload["identifier"],
+                "identifier_type": payload["identifier_type"],
+                "license_key": payload["license"]["key"],
+                "license_name": payload["license"]["name"],
+            },
+        )
+
+    resp = HttpResponse(content, content_type=content_type)
+    resp["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return resp

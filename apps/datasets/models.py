@@ -1768,3 +1768,51 @@ class CustomLicense(models.Model):
 
     def __str__(self):
         return f"{self.key} ({self.name})"
+
+
+class LicenseAcceptance(models.Model):
+    """Audit record of a user accepting a dataset's license terms before download or share."""
+
+    class Context(models.TextChoices):
+        DOWNLOAD = "download", "Download"
+        SHARE_CLAIM = "share_claim", "Share Claim"
+        SHARE_REQUEST = "share_request", "Share Request"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="license_acceptances",
+    )
+    dataset = models.ForeignKey(
+        Dataset,
+        on_delete=models.CASCADE,
+        related_name="license_acceptances",
+    )
+    release = models.ForeignKey(
+        DatasetRelease,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="license_acceptances",
+    )
+    license_key = models.CharField(max_length=64)
+    license_name = models.CharField(max_length=255, blank=True)
+    custom_terms_snapshot = models.TextField(blank=True)
+    context = models.CharField(
+        max_length=32,
+        choices=Context.choices,
+        default=Context.DOWNLOAD,
+    )
+    accepted_at = models.DateTimeField(auto_now_add=True)
+    ip_address = models.CharField(max_length=64, blank=True)
+
+    class Meta:
+        ordering = ["-accepted_at"]
+        indexes = [
+            models.Index(fields=["user", "dataset", "license_key"]),
+        ]
+
+    def __str__(self):
+        return f"{self.user_id} accepted {self.license_key} for {self.dataset_id}"
+

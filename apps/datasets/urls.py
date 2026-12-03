@@ -91,6 +91,9 @@ urlpatterns += [
     path("<uuid:dataset_id>/releases/", v2_views.release_history_view, name="v2-release-history"),
     path("<uuid:dataset_id>/releases/<uuid:release_id>/", v2_views.release_detail_view, name="v2-release-detail"),
     path("<uuid:dataset_id>/releases/<uuid:release_id>/files/<uuid:logical_file_id>/download/", v2_views.release_file_download_view, name="v2-release-file-download"),
+    path("<uuid:dataset_id>/citation/", v2_views.dataset_citation_view, name="v2-dataset-citation"),
+    path("<uuid:dataset_id>/citation/export/", v2_views.dataset_citation_export_log_view, name="v2-dataset-citation-export"),
+    path("<uuid:dataset_id>/citation/download/", v2_views.dataset_citation_download_view, name="v2-dataset-citation-download"),
 ]
 
 # ORDP-owned persistent identifier API and resolver

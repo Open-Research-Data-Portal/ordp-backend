@@ -1005,6 +1005,19 @@ def download_dataset_file(request, dataset_id, file_id):
     )
     if not allowed:
         return Response({"detail": "You don't have permission to download this file."}, status=403)
+    from apps.sharing.views import _ensure_license_acceptance, _license_log_extra
+
+    license_error = _ensure_license_acceptance(request, dataset, context="download")
+    if license_error is not None:
+        return license_error
+    license_extra, _ = _license_log_extra(dataset, file_id=str(dataset_file.id))
+    log_activity(
+        user=request.user,
+        action="dataset_file_downloaded",
+        target_object=f"Dataset:{dataset.id}",
+        ip_address=get_client_ip(request),
+        extra=license_extra,
+    )
     return Response({"download_url": presigned_download_url(dataset_file.file_key)})
 
 
