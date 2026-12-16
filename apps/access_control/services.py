@@ -45,6 +45,37 @@ REVIEWER_PLATFORM_CODES = (
     "dataset.approve", "dataset.publish",
 )
 
+# Role permissions are the baseline for every account.  Direct and group
+# grants remain the mechanism for additional, scoped access and can still be
+# revoked or expired independently.
+PUBLIC_PLATFORM_CODES = (
+    "dataset.create", "access_request.create", "access_request.view",
+)
+
+ROLE_DEFAULT_PLATFORM_CODES = {
+    UserRole.RoleChoice.PUBLIC: PUBLIC_PLATFORM_CODES,
+    UserRole.RoleChoice.REVIEWER: REVIEWER_PLATFORM_CODES,
+    UserRole.RoleChoice.ADMIN: ADMIN_PLATFORM_CODES,
+}
+
+
+def role_default_permissions(user):
+    """Return the platform permissions supplied by the user's roles."""
+    if not user or not user.is_authenticated or not user.is_active:
+        return []
+
+    roles = set(UserRole.objects.filter(profile__user=user).values_list("role", flat=True))
+    # Keep staff/superuser behavior aligned with IsAdminOnly even if an older
+    # account does not have the corresponding UserRole row.
+    if user.is_staff or user.is_superuser:
+        roles.add(UserRole.RoleChoice.ADMIN)
+
+    permissions = []
+    for role in roles:
+        for code in ROLE_DEFAULT_PLATFORM_CODES.get(role, ()):
+            permissions.append({"code": code, "role": role})
+    return permissions
+
 
 def validate_scope(resource_type, resource_id):
     if resource_type == "platform" and resource_id is None:
@@ -85,6 +116,13 @@ def active_grants(user, permission_code=None, resource_type=None, resource_id=No
 def other_permission_manager_exists(*, excluded_direct=None, excluded_group_grant=None,
                                     excluded_group=None, excluded_member=None):
     """Check whether a live manager will remain after one access change."""
+    # Administrators receive user.permission.grant from their role.  A direct
+    # grant must not be treated as the only remaining manager when that role
+    # still provides the authority.
+    if UserRole.objects.filter(
+        profile__user__is_active=True, role=UserRole.RoleChoice.ADMIN,
+    ).exists():
+        return True
     live = _active_q()
     direct = UserPermissionGrant.objects.filter(
         live, permission_id="user.permission.grant", resource_type="platform", user__is_active=True,
@@ -117,17 +155,9 @@ def _has_exact_permission(user, action, resource_type="platform", resource_id=No
 
 def has_permission(user, action, resource_type="platform", resource_id=None):
     """Deny-by-default evaluation with optional project.view → dataset inheritance."""
-    # Admin roles are platform administrators even when legacy permission
-    # backfill has not created the corresponding direct grants yet.
-    if (
-        user
-        and user.is_authenticated
-        and user.is_active
-        and UserRole.objects.filter(
-            profile__user=user, role=UserRole.RoleChoice.ADMIN
-        ).exists()
-        and action in ADMIN_PLATFORM_CODES
-    ):
+    if resource_type == "platform" and action in {
+        row["code"] for row in role_default_permissions(user)
+    }:
         return True
     if _has_exact_permission(user, action, resource_type, resource_id):
         return True
@@ -158,6 +188,20 @@ def has_permission(user, action, resource_type="platform", resource_id=None):
 def effective_permissions(user, resource_type=None, resource_id=None):
     direct, inherited = active_grants(user, resource_type=resource_type, resource_id=resource_id)
     entries = {}
+    if resource_type in (None, "platform"):
+        for default in role_default_permissions(user):
+            permission = Permission.objects.filter(pk=default["code"]).first()
+            if not permission:
+                continue
+            key = (permission.code, "platform", None)
+            row = entries.setdefault(key, {
+                "code": permission.code, "name": permission.name,
+                "resource_type": "platform", "resource_id": None,
+                "sources": [],
+            })
+            row["sources"].append({
+                "type": "role", "role": default["role"], "expires_at": None,
+            })
     for grant in direct.select_related("permission"):
         key = (grant.permission_id, grant.resource_type, grant.resource_id)
         row = entries.setdefault(key, {

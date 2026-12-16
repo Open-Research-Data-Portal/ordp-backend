@@ -33,6 +33,35 @@ class PermissionSystemTests(TestCase):
     def setUp(self):
         self.client = APIClient()
 
+    def test_role_permissions_are_default_and_direct_grants_are_additive(self):
+        public_user = self.users[0]
+        self.assertTrue(has_permission(public_user, "dataset.create"))
+        self.assertTrue(has_permission(public_user, "access_request.create"))
+        self.assertFalse(has_permission(public_user, "user.manage"))
+
+        UserRole.objects.create(profile=public_user.profile, role=UserRole.RoleChoice.REVIEWER)
+        self.assertTrue(has_permission(public_user, "dataset.approve"))
+        self.assertTrue(has_permission(public_user, "access_request.review"))
+        self.assertFalse(has_permission(public_user, "user.manage"))
+
+        UserRole.objects.create(profile=public_user.profile, role=UserRole.RoleChoice.ADMIN)
+        self.assertTrue(has_permission(public_user, "user.manage"))
+        self.assertTrue(has_permission(public_user, "group.permission.manage"))
+
+        permission = Permission.objects.get(pk="dataset.view")
+        grant = grant_to_user(self.manager, public_user, permission, "dataset", self.datasets[0].id)
+        self.assertTrue(has_permission(public_user, "dataset.view", "dataset", self.datasets[0].id))
+        revoke_user_grant(self.manager, grant)
+        self.assertFalse(has_permission(public_user, "dataset.view", "dataset", self.datasets[0].id))
+        self.assertTrue(has_permission(public_user, "dataset.create"))
+
+    def test_effective_permissions_expose_role_sources(self):
+        rows = effective_permissions(self.users[0])
+        dataset_create = next(row for row in rows if row["code"] == "dataset.create")
+        self.assertEqual(dataset_create["resource_type"], "platform")
+        self.assertEqual(dataset_create["sources"][0]["type"], "role")
+        self.assertEqual(dataset_create["sources"][0]["role"], UserRole.RoleChoice.PUBLIC)
+
     def test_user_management_audit_is_scoped_to_affected_user(self):
         target, other = self.users[:2]
         PermissionAuditLog.objects.create(actor=self.manager, target_user=target, action="user.grant")
