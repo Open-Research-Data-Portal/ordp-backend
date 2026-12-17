@@ -25,16 +25,42 @@ def _create_assignment(dataset, reviewer_profile):
     return assignment
 
 
-def assign_reviewers(dataset):
-    """
-    Assign reviewers to a dataset.
+def _pending_assignment_count_annotation():
+    """Count live assignment rows on pending datasets (not the legacy single FK)."""
+    from ..models import Dataset
 
-    The workflow needs at least two eligible reviewers before moderation can
-    begin, and uses up to three reviewers when available.
-    """
-    from ..models import Dataset, Contributor
+    return Count(
+        "user__dataset_reviewer_assignments",
+        filter=Q(user__dataset_reviewer_assignments__dataset__status=Dataset.Status.PENDING),
+        distinct=True,
+    )
 
-    category = getattr(getattr(dataset, "metadata", None), "category", None)
+
+def _reviewers_by_load(queryset, limit=None):
+    """
+    Return eligible reviewer profiles ordered lightest-first.
+
+    Shuffle within the same load so ties stay fair, then keep the full ranked
+    list (or the first `limit` entries). Never drop heavier reviewers when the
+    lightest tier has fewer than MIN_REVIEWERS people — that used to abort
+    assignment entirely once loads diverged.
+    """
+    candidates = list(queryset.annotate(pending_count=_pending_assignment_count_annotation()))
+    if not candidates:
+        return []
+    random.shuffle(candidates)
+    candidates.sort(key=lambda profile: profile.pending_count)
+    if limit is None:
+        return candidates
+    return candidates[:limit]
+
+
+def _eligible_reviewer_profiles(dataset, *, exclude_user_ids=None):
+    from apps.access_control.models import GroupPermissionGrant, UserPermissionGrant
+    from django.utils import timezone
+    from ..models import Contributor
+
+    exclude_user_ids = set(exclude_user_ids or [])
 
     coauthor_user_ids = (
         Contributor.objects
@@ -54,10 +80,6 @@ def assign_reviewers(dataset):
         .values_list("user_id", flat=True)
     )
 
-    from apps.access_control.models import GroupPermissionGrant, UserPermissionGrant
-    from django.db.models import Q
-    from django.utils import timezone
-
     live = Q(revoked_at__isnull=True) & (Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
     approve_user_ids = set(UserPermissionGrant.objects.filter(
         live, permission_id="dataset.approve", resource_type="platform",
@@ -67,23 +89,31 @@ def assign_reviewers(dataset):
         group__archived_at__isnull=True,
     ).values_list("group__memberships__user_id", flat=True))
 
-    base = (
+    return (
         UserProfile.objects
         .filter(Q(roles__role=UserRole.RoleChoice.REVIEWER) | Q(user_id__in=approve_user_ids))
         .exclude(user_id=dataset.owner_id)
         .exclude(user_id__in=coauthor_user_ids)
         .exclude(user_id__in=major_change_user_ids)
         .exclude(user_id__in=minor_change_user_ids)
+        .exclude(user_id__in=exclude_user_ids)
         .exclude(user__password__startswith="!")
         .distinct()
     )
 
-    # Never assign the same reviewer twice.
+
+def assign_reviewers(dataset):
+    """
+    Assign reviewers to a dataset.
+
+    The workflow needs at least two eligible reviewers before moderation can
+    begin, and uses up to three reviewers when available.
+    """
     already_assigned = DatasetReviewerAssignment.objects.filter(
         dataset=dataset
     ).values_list("reviewer_id", flat=True)
 
-    base = base.exclude(user_id__in=already_assigned)
+    base = _eligible_reviewer_profiles(dataset, exclude_user_ids=already_assigned)
 
     # We need the minimum reviewer count before moderation can begin.
     if base.count() < MIN_REVIEWERS:
@@ -91,49 +121,18 @@ def assign_reviewers(dataset):
         dataset.save(update_fields=["assigned_reviewer"])
         return []
 
-    def get_least_loaded(queryset):
-        candidates = list(
-            queryset.annotate(
-                pending_count=Count(
-                    "user__assigned_datasets",
-                    filter=Q(
-                        user__assigned_datasets__status=Dataset.Status.PENDING
-                    ),
-                )
-            )
-        )
+    category = getattr(getattr(dataset, "metadata", None), "category", None)
 
-        if not candidates:
-            return []
-
-        candidates.sort(key=lambda profile: profile.pending_count)
-
-        # Get everyone tied at the lowest workload, then randomly select
-        # from that group until we have three reviewers.
-        min_load = candidates[0].pending_count
-        least_loaded = [
-            profile
-            for profile in candidates
-            if profile.pending_count == min_load
-        ]
-
-        random.shuffle(least_loaded)
-
-        return least_loaded
-
-    # Prefer reviewers who are interested in the dataset category.
+    # Prefer reviewers interested in the dataset category, but only when that
+    # group alone can satisfy the minimum. Otherwise use the full ranked pool.
     if category is not None:
-        preferred = get_least_loaded(base.filter(interests=category))
-
+        preferred = _reviewers_by_load(base.filter(interests=category), MAX_REVIEWERS)
         if len(preferred) >= MIN_REVIEWERS:
-            selected = preferred[:MAX_REVIEWERS]
+            selected = preferred
         else:
-            # Not enough category-matched reviewers; use all eligible
-            # reviewers while still requiring the minimum total.
-            all_candidates = get_least_loaded(base)
-            selected = all_candidates[:MAX_REVIEWERS]
+            selected = _reviewers_by_load(base, MAX_REVIEWERS)
     else:
-        selected = get_least_loaded(base)[:MAX_REVIEWERS]
+        selected = _reviewers_by_load(base, MAX_REVIEWERS)
 
     if len(selected) < MIN_REVIEWERS:
         dataset.assigned_reviewer = None
@@ -149,6 +148,8 @@ def assign_reviewers(dataset):
     dataset.save(update_fields=["assigned_reviewer"])
 
     return assignments
+
+
 def top_up_reviewers(dataset):
     """
     Called after a reviewer is revoked mid-review. Fills only the
@@ -158,8 +159,6 @@ def top_up_reviewers(dataset):
     is simply left short, which already shows up in the moderation
     queue for any admin to see).
     """
-    from ..models import Dataset
-
     already_assigned = list(
         DatasetReviewerAssignment.objects.filter(dataset=dataset).values_list("reviewer_id", flat=True)
     )
@@ -167,53 +166,18 @@ def top_up_reviewers(dataset):
     if needed <= 0:
         return []
 
+    base = _eligible_reviewer_profiles(dataset, exclude_user_ids=already_assigned)
     category = getattr(getattr(dataset, "metadata", None), "category", None)
-
-    from apps.access_control.models import GroupPermissionGrant, UserPermissionGrant
-    from django.db.models import Q
-    from django.utils import timezone
-
-    live = Q(revoked_at__isnull=True) & (Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
-    approve_user_ids = set(UserPermissionGrant.objects.filter(
-        live, permission_id="dataset.approve", resource_type="platform",
-    ).values_list("user_id", flat=True))
-    approve_user_ids |= set(GroupPermissionGrant.objects.filter(
-        live, permission_id="dataset.approve", resource_type="platform",
-        group__archived_at__isnull=True,
-    ).values_list("group__memberships__user_id", flat=True))
-
-    base = (
-        UserProfile.objects
-        .filter(Q(roles__role=UserRole.RoleChoice.REVIEWER) | Q(user_id__in=approve_user_ids))
-        .exclude(user_id=dataset.owner_id)
-        .exclude(user_id__in=already_assigned)
-        .distinct()
-    )
-
-    def get_least_loaded(queryset, limit):
-        candidates = list(
-            queryset.annotate(
-                pending_count=Count(
-                    "user__assigned_datasets",
-                    filter=Q(user__assigned_datasets__status=Dataset.Status.PENDING),
-                )
-            )
-        )
-        if not candidates:
-            return []
-        candidates.sort(key=lambda profile: profile.pending_count)
-        min_load = candidates[0].pending_count
-        least_loaded = [p for p in candidates if p.pending_count == min_load]
-        random.shuffle(least_loaded)
-        return least_loaded[:limit]
 
     selected = []
     if category is not None:
-        selected = get_least_loaded(base.filter(interests=category), needed)
+        selected = _reviewers_by_load(base.filter(interests=category), needed)
     if len(selected) < needed:
-        remaining_needed = needed - len(selected)
         already_picked_ids = {p.user_id for p in selected}
-        fallback = get_least_loaded(base.exclude(user_id__in=already_picked_ids), remaining_needed)
-        selected += fallback
+        remaining = _reviewers_by_load(
+            base.exclude(user_id__in=already_picked_ids),
+            needed - len(selected),
+        )
+        selected += remaining
 
     return [_create_assignment(dataset, profile) for profile in selected]
