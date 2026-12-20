@@ -145,9 +145,19 @@ def apply_common_filters(qs, params, user):
 
     has_multiple_versions = params.get("has_multiple_versions", "").strip()
     if has_multiple_versions == "true":
-        qs = qs.filter(version__gt=1)
+        qs = qs.annotate(
+            _published_release_count=Count(
+                "releases",
+                filter=Q(releases__status="published"),
+            )
+        ).filter(Q(version__gt=1) | Q(_published_release_count__gt=1))
     elif has_multiple_versions == "false":
-        qs = qs.filter(version=1)
+        qs = qs.annotate(
+            _published_release_count=Count(
+                "releases",
+                filter=Q(releases__status="published"),
+            )
+        ).filter(version=1, _published_release_count__lte=1)
 
     download_min = params.get("download_min", "").strip()
     download_max = params.get("download_max", "").strip()

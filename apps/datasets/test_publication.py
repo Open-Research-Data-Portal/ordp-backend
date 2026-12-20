@@ -175,8 +175,9 @@ class InitialPublicationTests(PublicationTestCase):
         self.assertEqual(release.files.count(), 2)
         logical_ids = set(release.files.values_list("logical_file_id", flat=True))
         self.assertEqual(logical_ids, set(dataset.files.values_list("id", flat=True)))
-        self.assertEqual(release.persistent_identifier, f"ordp:{dataset.id}:v1.0.0")
-        self.assertEqual(dataset.persistent_identifier, f"ordp:{dataset.id}")
+        self.assertTrue(release.persistent_identifier.startswith("ORDP-REL-"))
+        self.assertTrue(release.persistent_identifier.endswith(".v1.0.0"))
+        self.assertTrue(dataset.persistent_identifier.startswith("ORDP-DS-"))
         self.assertEqual(dataset.current_version.file_key, release.files.first().stored_object.storage_key)
 
     def test_citation_snapshot_derived_from_same_metadata_snapshot(self):

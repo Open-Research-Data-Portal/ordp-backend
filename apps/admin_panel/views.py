@@ -4,7 +4,7 @@ from django.shortcuts import get_object_or_404
 from django.db.models import Count, F
 from django.db import transaction
 from apps.accounts.permissions import IsReviewerOrAdmin, IsAdminOnly, IsReviewerOnly
-from apps.datasets.models import Dataset, PendingContentUpdate
+from apps.datasets.models import Dataset, PendingContentUpdate, DatasetProposal
 from apps.datasets.serializers import PendingContentUpdateSerializer
 from apps.metadata.models import FallbackThumbnail
 from apps.notifications.services import notify
@@ -330,6 +330,64 @@ def suggest_thumbnail(request, dataset_id):
 def content_update_queue(request):
     qs = PendingContentUpdate.objects.filter(status="pending").select_related("dataset", "submitted_by")
     return Response(PendingContentUpdateSerializer(qs, many=True).data)
+
+
+@api_view(["GET"])
+@permission_classes([IsReviewerOrAdmin])
+def proposal_queue(request):
+    """Queue of V2 dataset proposals awaiting review or filtered by status."""
+    status_filter = request.query_params.get("status", DatasetProposal.Status.PENDING_REVIEW)
+    qs = DatasetProposal.objects.select_related(
+        "dataset", "base_release", "submitted_by", "submitted_by__profile"
+    ).prefetch_related("votes", "files")
+
+    if status_filter != "all":
+        qs = qs.filter(status=status_filter)
+
+    if not request.user.is_superuser:
+        qs = qs.exclude(status=DatasetProposal.Status.DRAFT)
+
+    dataset_id = request.query_params.get("dataset_id")
+    if dataset_id:
+        qs = qs.filter(dataset_id=dataset_id)
+
+    results = []
+    for proposal in qs.order_by("-submitted_at", "-created_at"):
+        sub = proposal.submitted_by
+        sub_profile = getattr(sub, "profile", None) if sub else None
+        results.append({
+            "id": str(proposal.id),
+            "dataset_id": str(proposal.dataset_id),
+            "dataset_title": proposal.dataset.title,
+            "base_release_id": str(proposal.base_release_id) if proposal.base_release_id else None,
+            "base_release_version": proposal.base_release.version if proposal.base_release else None,
+            "status": proposal.status,
+            "source": proposal.source,
+            "declared_change_type": proposal.declared_change_type,
+            "computed_min_change_type": proposal.computed_min_change_type,
+            "final_change_type": proposal.final_change_type,
+            "change_summary": proposal.change_summary,
+            "release_notes": proposal.release_notes,
+            "submitted_by": {
+                "id": proposal.submitted_by_id,
+                "name": getattr(sub_profile, "full_name", "") or "",
+                "email": sub.email if sub else "",
+            },
+            "submitted_at": proposal.submitted_at,
+            "created_at": proposal.created_at,
+            "file_count": proposal.files.count(),
+            "votes": [{
+                "reviewer_id": v.reviewer_id,
+                "reviewer_name": getattr(getattr(v.reviewer, "profile", None), "full_name", ""),
+                "vote": v.vote,
+                "reason": v.reason,
+                "voted_at": v.voted_at,
+            } for v in proposal.votes.all()],
+            "approve_votes": proposal.votes.filter(vote="approve").count(),
+            "reject_votes": proposal.votes.filter(vote="reject").count(),
+            "has_voted": proposal.votes.filter(reviewer=request.user).exists(),
+        })
+    return Response(results)
 
 
 

@@ -14,7 +14,10 @@ from ..models import (
 )
 
 User = get_user_model()
-MIN_REVIEWER_QUORUM = 3
+def get_reviewer_quorum():
+    return getattr(settings, "ORDP_REVIEWER_QUORUM", 3)
+
+MIN_REVIEWER_QUORUM = getattr(settings, "ORDP_REVIEWER_QUORUM", 3)
 RECEIVED_DOWNLOAD_ACTIONS = ["owner_download", "contributor_download", "dataset_download", "reviewer_download"]
 
 
@@ -69,6 +72,10 @@ def _notify_watchers(dataset, exclude_user, message):
             message=message, dataset=dataset, link_path=f"/datasets/{dataset.id}",
         )
     DatasetWatcher.objects.filter(dataset=dataset).delete()
+
+notify_regular_recipients = _notify_regular_recipients
+notify_watchers = _notify_watchers
+
 
 def _grant_contributor_status(dataset, user):
     """Earned the first time someone's revision (minor or major) is applied
@@ -208,7 +215,7 @@ def resolve_revision_request_votes(request: RevisionRequest):
         return {"status": request.status}
 
     total_reviewers = _reviewers().count()
-    quorum = min(MIN_REVIEWER_QUORUM, total_reviewers) or 1
+    quorum = min(get_reviewer_quorum(), total_reviewers) or 1
     approve_votes = request.votes.filter(vote="approve").count()
     reject_votes = request.votes.filter(vote="reject").count()
     votes_cast = approve_votes + reject_votes
@@ -288,7 +295,7 @@ def resolve_content_update_votes(update: PendingContentUpdate):
         return {"status": update.status}
 
     total_reviewers = _reviewers().count()
-    quorum = min(MIN_REVIEWER_QUORUM, total_reviewers) or 1
+    quorum = min(get_reviewer_quorum(), total_reviewers) or 1
     approve_votes = update.votes.filter(vote="approve").count()
     reject_votes = update.votes.filter(vote="reject").count()
     votes_cast = approve_votes + reject_votes

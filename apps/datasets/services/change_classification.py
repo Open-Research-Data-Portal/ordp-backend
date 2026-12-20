@@ -18,20 +18,11 @@ class ProposalClassification:
 
 
 MAJOR_EXACT_PATHS = {
-    "title", "category", "creator.name", "contributors",
-    "coverage.geographic", "coverage.temporal",
-    "methodology.collection_method", "methodology.instances_represent",
-    "methodology.data_preprocessing", "methodology.recommended_data_splits",
-    "methodology.sensitive_data_disclosure", "methodology.has_header",
-    "methodology.has_missing_values", "creator.affiliation",
-    "citation.collaborators_text", "citation.sponsor_or_grant",
+    "title", "creator.name",
 }
 MINOR_PATHS = {
     "keywords", "languages", "characteristics", "resources.related_resources",
 }
-# Automatic publication is deliberately narrower than PATCH classification.
-# Only presentation-level changes to these fields can bypass review, and only
-# when the old/new text has identical words (punctuation/spacing-only change).
 FORMAT_ONLY_AUTO_PATHS = {"description", "citation.citation_notes"}
 
 # A sentinel is required because dict.get() collapses a missing key and an
@@ -55,33 +46,98 @@ def _word_sequence(value):
     return tuple(re.findall(r"[\w]+", value.casefold(), flags=re.UNICODE))
 
 
+def _extract_contributor_names(value):
+    if not isinstance(value, list):
+        return set()
+    names = set()
+    for item in value:
+        if isinstance(item, dict):
+            name = (item.get("name") or "").strip().casefold()
+            if name:
+                names.add(name)
+        elif isinstance(item, str) and item.strip():
+            names.add(item.strip().casefold())
+    return names
+
+
 def _rank_metadata_change(path, old, new):
-    if path in MAJOR_EXACT_PATHS or path.startswith("category.") or path.startswith("coverage.") or path.startswith("methodology."):
+    """
+    Classify metadata path changes into SemVer severity ranks:
+    0 = PATCH, 1 = MINOR, 2 = MAJOR
+    """
+    # 1. Creator affiliation correction -> PATCH
+    if path == "creator.affiliation":
+        return 0
+
+    # 2. Contributors
+    if path == "contributors" or path.startswith("contributors"):
+        old_names = _extract_contributor_names(old)
+        new_names = _extract_contributor_names(new)
+        # Removing a credited contributor -> MAJOR
+        if old_names - new_names:
+            return 2
+        # Adding a contributor -> MINOR
+        if new_names - old_names:
+            return 1
+        # Same contributors, only affiliation / order changed -> PATCH
+        return 0
+
+    # 3. Funding & Sponsorship
+    if path in ("citation.sponsor_or_grant", "sponsor_or_grant"):
+        old_str = (old or "").strip() if isinstance(old, str) else ""
+        new_str = (new or "").strip() if isinstance(new, str) else ""
+        if not old_str and new_str:
+            return 1  # Adding funding acknowledgment -> MINOR
+        if old_str and new_str:
+            return 0  # Funding acknowledgment correction -> PATCH
+        if old_str and not new_str:
+            return 2  # Removing funding acknowledgment -> MAJOR
+        return 0
+
+    # 4. Collaborators text
+    if path in ("citation.collaborators_text", "collaborators_text"):
+        old_str = (old or "").strip() if isinstance(old, str) else ""
+        new_str = (new or "").strip() if isinstance(new, str) else ""
+        if not old_str and new_str:
+            return 1  # Adding collaborators -> MINOR
+        if old_str and new_str:
+            return 0  # Correcting collaborators -> PATCH
+        if old_str and not new_str:
+            return 2  # Removing collaborators -> MAJOR
+        return 0
+
+    # 5. Scientific methodology -> always MAJOR
+    if path.startswith("methodology.") or path == "methodology":
         return 2
+
+    # 6. Title, Category, Creator name, Coverage -> MAJOR
+    if path in MAJOR_EXACT_PATHS or path.startswith("category") or path.startswith("coverage"):
+        return 2
+
+    # 7. Minor paths: keywords, languages, characteristics, related resources
     if path in MINOR_PATHS:
         if isinstance(old, list) and isinstance(new, list):
             old_set, new_set = set(old), set(new)
-            if old_set <= new_set:
-                return 1 if old_set != new_set else 0
-            return 2
+            if old_set < new_set:
+                return 1  # Additions only -> MINOR
+            if old_set != new_set:
+                return 2  # Removals or changes -> MAJOR
+            return 0
         if path == "resources.related_resources" and isinstance(old, str) and isinstance(new, str):
             old_items = {x.strip() for x in re.split(r"[;\n]", old) if x.strip()}
             new_items = {x.strip() for x in re.split(r"[;\n]", new) if x.strip()}
             if old_items < new_items:
                 return 1
-            if new_items < old_items:
+            if old_items != new_items:
                 return 2
-            return 2 if old_items != new_items else 0
+            return 0
         return 1
-    if path.startswith("contributors"):
-        return 2
-    # Citation-specific policy is intentionally not implemented here. Until a
-    # field has an explicit policy, classify it conservatively like any other
-    # unknown metadata path rather than silently treating it as PATCH.
-    if path == "description":
+
+    # 8. Description & citation notes -> PATCH
+    if path in ("description", "citation.citation_notes"):
         return 0
-    # Unknown or newly introduced snapshot paths must never silently become
-    # no-review PATCHes. Conservative MAJOR classification forces review.
+
+    # Default unknown or newly introduced metadata paths: conservative MAJOR
     return 2
 
 
@@ -107,10 +163,18 @@ def classify_proposal(proposal):
         _rank_metadata_change(path, before.get(path, _MISSING), after.get(path, _MISSING))
         for path in changed_paths
     ]
-    if removed or replaced:
-        ranks.append(2)
+    if removed:
+        ranks.append(2)  # File removal is MAJOR
+    if replaced:
+        # File replacement considers scientific meaning:
+        # If declared as PATCH by submitter (meaning-preserving data fix), rank 0.
+        # Otherwise, defaults to MAJOR (rank 2, scientific schema/meaning changed).
+        if proposal.declared_change_type == ChangeType.PATCH:
+            ranks.append(0)
+        else:
+            ranks.append(2)
     if added:
-        ranks.append(1)
+        ranks.append(1)  # File addition is MINOR
     rank = max(ranks, default=0)
     minimum = (ChangeType.PATCH, ChangeType.MINOR, ChangeType.MAJOR)[rank]
 

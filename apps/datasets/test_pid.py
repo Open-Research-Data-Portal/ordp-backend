@@ -192,6 +192,7 @@ class ResourceIdentifierModelTests(TestCase):
                 relationship_type=ResourceRelationship.Type.HAS_VERSION,
             )
 
+    @override_settings(ORDP_DOI_RESOLVER_BASE_URL="https://doi.org")
     def test_official_link_is_only_exposed_after_registration(self):
         pending = ResourceIdentifier.objects.create(
             dataset=self.dataset,
@@ -673,6 +674,7 @@ class PIDWithdrawalAndAPITests(TestCase):
         self.assertIsNone(doi_item["official_doi_link"])
         self.assertEqual(doi_item["registration_status"], "pending")
 
+    @override_settings(ORDP_DOI_RESOLVER_BASE_URL="https://doi.org")
     def test_api_exposes_official_link_only_for_registered_identifier(self):
         ResourceIdentifier.objects.create(
             dataset=self.dataset,
@@ -707,6 +709,7 @@ class PIDWithdrawalAndAPITests(TestCase):
         self.assertEqual(version["lifecycle_status"], "withdrawn")
         self.assertEqual(version["official_doi_link"], None)
 
+    @override_settings(ORDP_DOI_RESOLVER_BASE_URL="https://doi.org")
     def test_registered_doi_remains_visible_after_release_withdrawal(self):
         release = publish_initial_dataset(self.dataset, self.owner)
         version = ResourceIdentifier.objects.get(release=release, scheme="doi")
@@ -998,3 +1001,232 @@ class PostgreSQLPIDGuardTests(TestCase):
                             timezone.now(),
                         ],
                     )
+
+
+class _MockHTTPResponse:
+    def __init__(self, status_code, body_dict):
+        self.status = status_code
+        self._raw = __import__("json").dumps(body_dict).encode("utf-8")
+
+    def read(self):
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class DataCiteDOIProviderTests(TestCase):
+    def setUp(self):
+        self.verify_patcher = patch(
+            "apps.datasets.services.publication.verify_stored_object_in_storage"
+        )
+        self.verify_patcher.start()
+        self.addCleanup(self.verify_patcher.stop)
+        self.owner = make_user("dataciteowner", "dataciteowner@aastu.edu.et")
+        self.dataset = _published_dataset(self.owner)
+        self.dataset.visibility = Dataset.Visibility.PUBLIC
+        self.dataset.save(update_fields=["visibility"])
+
+    @override_settings(
+        ORDP_DOI_REGISTRATION_ENABLED=True,
+        ORDP_DOI_PROVIDER="datacite",
+        ORDP_DOI_PREFIX="10.99999",
+        ORDP_DATACITE_API_URL="https://api.test.datacite.org",
+        ORDP_DATACITE_REPOSITORY_ID="AASTU.TEST",
+        ORDP_DATACITE_PASSWORD="test-secret-password",
+        ORDP_DATACITE_PUBLISHER="Addis Ababa Science and Technology University",
+        ORDP_DATACITE_EVENT="publish",
+        ORDP_PUBLIC_BASE_URL="https://ordp.aastu.edu.et",
+        ORDP_DOI_RESOLVER_BASE_URL="https://handle.test.datacite.org",
+    )
+    def test_datacite_test_fabrica_registration_with_demo_prefix_10_99999(self):
+        import json as _json
+        import base64 as _base64
+
+        release = publish_initial_dataset(self.dataset, self.owner)
+        ordp_concept = ResourceIdentifier.objects.get(
+            dataset=self.dataset, scheme=ResourceIdentifier.Scheme.ORDP, role=ResourceIdentifier.Role.CONCEPT
+        )
+        concept_doi = ResourceIdentifier.objects.get(
+            dataset=self.dataset, scheme=ResourceIdentifier.Scheme.DOI, role=ResourceIdentifier.Role.CONCEPT
+        )
+        version_doi = ResourceIdentifier.objects.get(
+            release=release, scheme=ResourceIdentifier.Scheme.DOI, role=ResourceIdentifier.Role.VERSION
+        )
+        self.assertEqual(concept_doi.provider, "datacite")
+        self.assertEqual(version_doi.provider, "datacite")
+        self.assertEqual(
+            concept_doi.landing_page_url,
+            f"https://ordp.aastu.edu.et/id/{ordp_concept.identifier_value}",
+        )
+
+        captured_requests = []
+
+        def fake_urlopen(req, timeout=None):
+            payload = _json.loads(req.data.decode("utf-8"))
+            captured_requests.append((req, payload, timeout))
+            doi_val = payload["data"]["attributes"]["doi"]
+            return _MockHTTPResponse(
+                201,
+                {
+                    "data": {
+                        "id": doi_val,
+                        "type": "dois",
+                        "attributes": {
+                            "doi": doi_val,
+                            "url": payload["data"]["attributes"]["url"],
+                            "state": "findable",
+                        },
+                    }
+                },
+            )
+
+        with patch("apps.datasets.services.pid.urllib.request.urlopen", side_effect=fake_urlopen):
+            for _ in range(2):
+                claim = claim_next_outbox_event()
+                self.assertIsNotNone(claim)
+                outcome = process_claimed_event(*claim)
+                self.assertEqual(outcome, "completed")
+
+        self.assertEqual(len(captured_requests), 2)
+        req, payload, _ = captured_requests[0]
+        self.assertEqual(req.get_method(), "PUT")
+        expected_doi = f"10.99999/{ordp_concept.identifier_value.lower()}"
+        self.assertEqual(req.full_url, f"https://api.test.datacite.org/dois/{expected_doi}")
+        expected_auth = _base64.b64encode(b"AASTU.TEST:test-secret-password").decode("ascii")
+        self.assertEqual(req.get_header("Authorization"), f"Basic {expected_auth}")
+        self.assertEqual(payload["data"]["attributes"]["prefix"], "10.99999")
+        self.assertEqual(payload["data"]["attributes"]["doi"], expected_doi)
+        self.assertEqual(payload["data"]["attributes"]["event"], "publish")
+        self.assertEqual(
+            payload["data"]["attributes"]["url"],
+            f"https://ordp.aastu.edu.et/id/{ordp_concept.identifier_value}",
+        )
+
+        concept_doi.refresh_from_db()
+        self.assertEqual(concept_doi.registration_status, ResourceIdentifier.RegistrationStatus.REGISTERED)
+        self.assertEqual(concept_doi.identifier_value, expected_doi)
+        self.assertEqual(
+            concept_doi.official_doi_link,
+            f"https://handle.test.datacite.org/{expected_doi}",
+        )
+
+        # Registered DOI resolves via ORDP PID resolver endpoint (including slash path).
+        client = APIClient()
+        resolve_res = client.get(f"/id/{expected_doi}/")
+        self.assertEqual(resolve_res.status_code, 200)
+        self.assertEqual(resolve_res.data["dataset_id"], str(self.dataset.pk))
+        self.assertEqual(resolve_res.data["citation"]["doi"], expected_doi)
+
+    @override_settings(
+        ORDP_DOI_REGISTRATION_ENABLED=True,
+        ORDP_DOI_PROVIDER="datacite",
+        ORDP_DOI_PREFIX="10.81234",
+        ORDP_DATACITE_API_URL="https://api.datacite.org",
+        ORDP_DATACITE_REPOSITORY_ID="AASTU.PROD",
+        ORDP_DATACITE_PASSWORD="prod-password",
+        ORDP_DATACITE_PUBLISHER="Addis Ababa Science and Technology University",
+        ORDP_PUBLIC_BASE_URL="https://ordp.aastu.edu.et",
+        ORDP_DOI_RESOLVER_BASE_URL="https://doi.org",
+    )
+    def test_switching_prefix_and_credentials_to_production_requires_config_only(self):
+        import json as _json
+
+        publish_initial_dataset(self.dataset, self.owner)
+        ordp_concept = ResourceIdentifier.objects.get(
+            dataset=self.dataset, scheme=ResourceIdentifier.Scheme.ORDP, role=ResourceIdentifier.Role.CONCEPT
+        )
+        expected_doi = f"10.81234/{ordp_concept.identifier_value.lower()}"
+
+        def fake_urlopen(req, timeout=None):
+            payload = _json.loads(req.data.decode("utf-8"))
+            self.assertTrue(req.full_url.startswith("https://api.datacite.org/dois/10.81234/"))
+            return _MockHTTPResponse(
+                201,
+                {
+                    "data": {
+                        "id": expected_doi,
+                        "type": "dois",
+                        "attributes": {
+                            "doi": expected_doi,
+                            "url": payload["data"]["attributes"]["url"],
+                            "state": "findable",
+                        },
+                    }
+                },
+            )
+
+        with patch("apps.datasets.services.pid.urllib.request.urlopen", side_effect=fake_urlopen):
+            claim = claim_next_outbox_event()
+            self.assertEqual(process_claimed_event(*claim), "completed")
+
+        concept_doi = ResourceIdentifier.objects.get(
+            dataset=self.dataset, scheme=ResourceIdentifier.Scheme.DOI, role=ResourceIdentifier.Role.CONCEPT
+        )
+        self.assertEqual(concept_doi.identifier_value, expected_doi)
+        self.assertEqual(concept_doi.official_doi_link, f"https://doi.org/{expected_doi}")
+
+    @override_settings(
+        ORDP_DOI_REGISTRATION_ENABLED=True,
+        ORDP_DOI_PROVIDER="datacite",
+        ORDP_DOI_PREFIX="10.xxxx",
+        ORDP_DATACITE_API_URL="https://api.test.datacite.org",
+        ORDP_DATACITE_REPOSITORY_ID="AASTU.TEST",
+        ORDP_DATACITE_PASSWORD="test-secret-password",
+    )
+    def test_invalid_non_numeric_doi_prefix_fails_permanently_without_network_call(self):
+        publish_initial_dataset(self.dataset, self.owner)
+        with patch("apps.datasets.services.pid.urllib.request.urlopen") as urlopen_mock:
+            claim = claim_next_outbox_event()
+            outcome = process_claimed_event(*claim)
+            urlopen_mock.assert_not_called()
+        self.assertEqual(outcome, OutboxEvent.Status.FAILED)
+        event = OutboxEvent.objects.get(pk=claim[0])
+        self.assertTrue(event.payload.get("_permanent_failure"))
+        self.assertIn("Invalid numeric DOI prefix", event.last_error)
+
+    @override_settings(
+        ORDP_DOI_REGISTRATION_ENABLED=True,
+        ORDP_DOI_PROVIDER="datacite",
+        ORDP_DOI_PREFIX="10.99999",
+        ORDP_DATACITE_API_URL="https://api.test.datacite.org",
+        ORDP_DATACITE_REPOSITORY_ID="AASTU.TEST",
+        ORDP_DATACITE_PASSWORD="test-secret-password",
+        ORDP_PUBLIC_BASE_URL="https://ordp.aastu.edu.et",
+    )
+    def test_datacite_429_rate_limit_retries_and_422_fails_permanently(self):
+        import io
+        import urllib.error
+
+        publish_initial_dataset(self.dataset, self.owner)
+        err_429 = urllib.error.HTTPError(
+            "https://api.test.datacite.org/dois/...",
+            429,
+            "Too Many Requests",
+            {},
+            io.BytesIO(b'{"errors":[{"title":"Rate limit exceeded"}]}'),
+        )
+        with patch("apps.datasets.services.pid.urllib.request.urlopen", side_effect=err_429):
+            claim = claim_next_outbox_event()
+            outcome = process_claimed_event(*claim)
+        self.assertEqual(outcome, OutboxEvent.Status.PENDING)
+        event = OutboxEvent.objects.get(pk=claim[0])
+        self.assertGreater(event.available_at, timezone.now())
+
+        err_422 = urllib.error.HTTPError(
+            "https://api.test.datacite.org/dois/...",
+            422,
+            "Unprocessable Entity",
+            {},
+            io.BytesIO(b'{"errors":[{"title":"Prefix not owned by repository"}]}'),
+        )
+        with patch("apps.datasets.services.pid.urllib.request.urlopen", side_effect=err_422):
+            claim2 = claim_next_outbox_event()
+            outcome2 = process_claimed_event(*claim2)
+        self.assertEqual(outcome2, OutboxEvent.Status.FAILED)
+        event2 = OutboxEvent.objects.get(pk=claim2[0])
+        self.assertTrue(event2.payload.get("_permanent_failure"))
+        self.assertIn("Prefix not owned", event2.last_error)

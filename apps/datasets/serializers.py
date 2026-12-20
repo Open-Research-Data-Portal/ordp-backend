@@ -73,7 +73,7 @@ class DatasetFileSerializer(serializers.ModelSerializer):
 class ContributorSerializer(serializers.ModelSerializer):
     class Meta:
         model = Contributor
-        fields = ["id", "user", "name", "contributor_type", "order"]
+        fields = ["id", "user", "name", "contributor_type", "order", "permission"]
 
 
 class ResourceIdentifierSerializer(serializers.ModelSerializer):
@@ -119,6 +119,15 @@ class DatasetSerializer(serializers.ModelSerializer):
     views_series = serializers.SerializerMethodField()
     downloads_series = serializers.SerializerMethodField()
     archive_status = serializers.SerializerMethodField()
+    published_release_id = serializers.UUIDField(read_only=True, allow_null=True)
+    published_release = serializers.SerializerMethodField()
+    ordp_concept_pid = serializers.SerializerMethodField()
+    ordp_version_pid = serializers.SerializerMethodField()
+    doi = serializers.SerializerMethodField()
+    doi_status = serializers.SerializerMethodField()
+    doi_url = serializers.SerializerMethodField()
+    is_owner = serializers.SerializerMethodField()
+    has_active_proposal = serializers.SerializerMethodField()
     class Meta:
         model = Dataset
         fields = [
@@ -126,6 +135,8 @@ class DatasetSerializer(serializers.ModelSerializer):
             "title",
             "owner",
             "owner_name",
+            "is_owner",
+            "has_active_proposal",
             "visibility",
             "status",
             "is_active",
@@ -158,6 +169,15 @@ class DatasetSerializer(serializers.ModelSerializer):
 
             "created_at",
             "updated_at",
+
+            # V2 / release fields
+            "published_release_id",
+            "published_release",
+            "ordp_concept_pid",
+            "ordp_version_pid",
+            "doi",
+            "doi_status",
+            "doi_url",
         ]
 
         read_only_fields = [
@@ -167,6 +187,7 @@ class DatasetSerializer(serializers.ModelSerializer):
             "is_active",
             "is_archived",
             "archived_at",
+            "published_release_id",
         ]
 
     def _published_metadata_snapshot(self, obj):
@@ -177,6 +198,96 @@ class DatasetSerializer(serializers.ModelSerializer):
             if isinstance(snapshot, dict) and snapshot.get("schema_version") == release.snapshot_schema_version:
                 return snapshot
         return None
+
+    def get_ordp_concept_pid(self, obj):
+        from apps.datasets.models import ResourceIdentifier
+        return (
+            ResourceIdentifier.objects.filter(
+                dataset=obj,
+                scheme=ResourceIdentifier.Scheme.ORDP,
+                role=ResourceIdentifier.Role.CONCEPT,
+            )
+            .values_list("identifier_value", flat=True)
+            .first()
+        )
+
+    def get_ordp_version_pid(self, obj):
+        from apps.datasets.models import ResourceIdentifier, DatasetRelease
+        rel = obj.releases.filter(status=DatasetRelease.Status.PUBLISHED).order_by("-major", "-minor", "-patch").first()
+        if not rel:
+            return None
+        return (
+            ResourceIdentifier.objects.filter(
+                release=rel,
+                scheme=ResourceIdentifier.Scheme.ORDP,
+                role=ResourceIdentifier.Role.VERSION,
+            )
+            .values_list("identifier_value", flat=True)
+            .first()
+        )
+
+    def get_published_release(self, obj):
+        from apps.datasets.models import ResourceIdentifier, DatasetRelease
+        rel = obj.releases.filter(status=DatasetRelease.Status.PUBLISHED).order_by("-major", "-minor", "-patch").first()
+        if not rel:
+            return None
+        version_pid = ResourceIdentifier.objects.filter(
+            release=rel,
+            scheme=ResourceIdentifier.Scheme.ORDP,
+            role=ResourceIdentifier.Role.VERSION,
+        ).values_list("identifier_value", flat=True).first()
+        version_doi = ResourceIdentifier.objects.filter(
+            release=rel,
+            scheme=ResourceIdentifier.Scheme.DOI,
+            role=ResourceIdentifier.Role.VERSION,
+        ).first()
+        doi = (
+            version_doi.identifier_value
+            if version_doi and version_doi.registration_status == ResourceIdentifier.RegistrationStatus.REGISTERED
+            else None
+        )
+        return {
+            "id": str(rel.pk),
+            "version": rel.version,
+            "major": rel.major,
+            "minor": rel.minor,
+            "patch": rel.patch,
+            "status": rel.status,
+            "published_at": rel.published_at,
+            "ordp_version_pid": version_pid,
+            "doi": doi,
+            "doi_status": version_doi.registration_status if version_doi else "not_configured",
+            "doi_url": version_doi.official_doi_link if version_doi else None,
+        }
+
+    def _concept_doi_identifier(self, obj):
+        from apps.datasets.models import ResourceIdentifier
+        return ResourceIdentifier.objects.filter(
+            dataset=obj,
+            scheme=ResourceIdentifier.Scheme.DOI,
+            role=ResourceIdentifier.Role.CONCEPT,
+        ).first()
+
+    def get_doi(self, obj):
+        from apps.datasets.models import ResourceIdentifier
+        ri = self._concept_doi_identifier(obj)
+        if ri and ri.registration_status == ResourceIdentifier.RegistrationStatus.REGISTERED:
+            return ri.identifier_value
+        return None
+
+    def get_doi_status(self, obj):
+        ri = self._concept_doi_identifier(obj)
+        return ri.registration_status if ri else "not_configured"
+
+    def get_doi_url(self, obj):
+        ri = self._concept_doi_identifier(obj)
+        return ri.official_doi_link if ri else None
+
+    def get_is_owner(self, obj):
+        request = self.context.get("request")
+        if request and hasattr(request, "user") and request.user.is_authenticated:
+            return obj.owner_id == request.user.id
+        return False
 
     def get_contributors(self, obj):
         snapshot = self._published_metadata_snapshot(obj)
@@ -198,6 +309,7 @@ class DatasetSerializer(serializers.ModelSerializer):
                 "contributor_type": item.get("contributor_type", "contributor"),
                 "order": item.get("order", 1),
                 "affiliation": item.get("affiliation", ""),
+                "permission": getattr(match, "permission", None) if match else None,
             })
         return result
 
@@ -238,6 +350,8 @@ class DatasetSerializer(serializers.ModelSerializer):
             return []
 
     def get_version(self, obj):
+        if getattr(obj, "published_release", None):
+            return obj.published_release.version
         snapshot = self._published_metadata_snapshot(obj)
         if snapshot is not None:
             return obj.published_release.version
@@ -336,6 +450,10 @@ class DatasetSerializer(serializers.ModelSerializer):
             return "archive_pending"
 
         return "none"
+
+    def get_has_active_proposal(self, obj):
+        from .models import DatasetProposal
+        return obj.proposals.filter(status=DatasetProposal.Status.PENDING_REVIEW).exists()
 
 class InitUploadSerializer(serializers.Serializer):
     title = serializers.CharField(max_length=255)
