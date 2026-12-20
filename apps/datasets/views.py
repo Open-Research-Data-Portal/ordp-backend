@@ -10,7 +10,7 @@ from apps.accounts.models import ActivityLog
 from apps.datasets.services.file_validation import FileTypeMismatchError
 from .models import (
     Bookmark, Contributor, DatasetVersion, DatasetWatcher, UploadSession,
-    ResourceIdentifier,
+    ResourceIdentifier, MetadataEditAudit,
 )
 from django.shortcuts import get_object_or_404
 from apps.accounts.permissions import CanUploadDatasets
@@ -18,10 +18,11 @@ from apps.notifications.services import notify
 from apps.notifications.models import Notification
 from .services.diffing import compute_diff
 from .serializers import PrepareUploadSerializer
-from django.db import models as django_models
+from django.db import models as django_models, transaction
 from django.db.models import Q
 from django.conf import settings
 from django.utils import timezone
+from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes, parser_classes
 from rest_framework.parsers import MultiPartParser
 from rest_framework.permissions import IsAuthenticated, AllowAny
@@ -905,11 +906,12 @@ def my_datasets(request):
     qs = qs.distinct()
     return Response(DatasetSerializer(
         apply_ordering(qs, order_by) if order_by else qs.order_by("-created_at"),
+        context={"request": request},
         many=True
     ).data)
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
 def dataset_detail(request, dataset_id):
     dataset = get_object_or_404(Dataset, id=dataset_id, is_active=True)
 
@@ -1118,6 +1120,7 @@ OWNER_EDITABLE_FIELDS = (
 )
 SHARED_EDITABLE_METADATA_FIELDS = (
     "description",
+    "keywords",
     "category_id",
     "sponsor_or_grant",
     "related_resources",
@@ -1137,15 +1140,21 @@ SHARED_EDITABLE_METADATA_FIELDS = (
 @api_view(["PATCH"])
 @permission_classes([IsAuthenticated])
 def update_dataset(request, dataset_id):
-    """Owner / dataset.edit can change title/visibility. Contributors with
+    """Owner / dataset.edit can change title/visibility/license. Contributors with
     edit rights, dataset.edit, or dataset.metadata.edit can change descriptive
     metadata. Content uploads also accept dataset.upload / dataset.version.create."""
     dataset = get_object_or_404(Dataset, id=dataset_id, is_active=True)
     if dataset.published_release_id:
         semantic_fields = {
-            "title", "category_id", "geographic_coverage", "temporal_coverage",
+            "title", "category_id", "category",
+            "geographic_coverage", "temporal_coverage",
             "instances_represent", "collection_method", "data_preprocessing",
-            "language_ids", "characteristic_ids", "upload_session_id",
+            "recommended_data_splits", "sensitive_data_disclosure",
+            "has_header", "has_missing_values",
+            "language_ids", "characteristic_ids", "keyword_ids", "keywords",
+            "citation_notes", "collaborators_text", "sponsor_or_grant",
+            "related_resources", "doi_citation", "upload_session_id",
+            "creator", "contributors",
         }
         blocked = sorted(semantic_fields.intersection(request.data.keys()))
         if blocked:
@@ -1178,6 +1187,7 @@ def update_dataset(request, dataset_id):
     wants_metadata = (
         any(field in request.data for field in SHARED_EDITABLE_METADATA_FIELDS)
         or "category_id" in request.data
+        or "category" in request.data
         or "language_ids" in request.data
         or "characteristic_ids" in request.data
     )
@@ -1185,6 +1195,8 @@ def update_dataset(request, dataset_id):
 
     if wants_core and not can_edit_core:
         return Response({"detail": "You don't have permission to change title or visibility."}, status=403)
+    if not is_owner and "visibility" in request.data:
+        return Response({"detail": "Only the dataset owner can change visibility."}, status=403)
     if wants_metadata and not can_edit_metadata:
         return Response({"detail": "You don't have permission to edit this dataset's metadata."}, status=403)
     if wants_upload and not can_upload_content:
@@ -1193,89 +1205,143 @@ def update_dataset(request, dataset_id):
         if not (can_edit_core or can_edit_metadata or can_upload_content):
             return Response({"detail": "You don't have permission to update this dataset."}, status=403)
 
-    changed_fields = []
-    metadata_data = {}
-
-    if can_edit_core and wants_core:
-        if not is_owner and "visibility" in request.data:
-            return Response({"detail": "Only the dataset owner can change visibility."}, status=403)
-        if "visibility" in request.data and request.data["visibility"] not in Dataset.Visibility.values:
+    if "visibility" in request.data:
+        if dataset.published_release_id or dataset.status != Dataset.Status.DRAFT:
+            return Response(
+                {
+                    "detail": (
+                        "Direct modification of visibility via the update endpoint is not allowed for published or submitted datasets. "
+                        "Use the dedicated visibility endpoint (/api/datasets/{id}/visibility/) "
+                        "with an authorized justification."
+                    )
+                },
+                status=400,
+            )
+        if request.data["visibility"] not in Dataset.Visibility.values:
             return Response(
                 {"detail": f"visibility must be one of: {', '.join(Dataset.Visibility.values)}."}, status=400,
             )
 
-        for field in OWNER_EDITABLE_FIELDS if is_owner else ("title",):
-            if field in request.data:
-                setattr(dataset, field, request.data[field])
-                changed_fields.append(field)
+    changed_fields = []
+    with transaction.atomic():
+        dataset = Dataset.objects.select_for_update().get(pk=dataset_id)
+        before_snapshot = None
+        if dataset.published_release_id:
+            from copy import deepcopy
+            from .services.snapshots import current_published_metadata_snapshot
+            before_snapshot = deepcopy(current_published_metadata_snapshot(dataset))
 
-        dataset.save()
+        if can_edit_core and wants_core:
+            core_fields = OWNER_EDITABLE_FIELDS if is_owner else ("title",)
+            owner_changed = []
+            for field in core_fields:
+                if field in request.data:
+                    setattr(dataset, field, request.data[field])
+                    owner_changed.append(field)
+                    changed_fields.append(field)
+            if owner_changed:
+                dataset.save(update_fields=owner_changed)
 
-    if can_edit_metadata and hasattr(dataset, "metadata"):
-        metadata = dataset.metadata
+        metadata = None
+        metadata_data = {}
+        if can_edit_metadata:
+            from apps.metadata.models import Metadata, Category
+            metadata = Metadata.objects.filter(dataset=dataset).first()
+            if not metadata:
+                default_cat = Category.objects.filter(status=Category.Status.APPROVED).first()
+                if default_cat:
+                    metadata = Metadata.objects.create(dataset=dataset, category=default_cat)
 
-        metadata_data = {
-            field: request.data[field]
-            for field in SHARED_EDITABLE_METADATA_FIELDS
-            if field in request.data
-        }
+            if metadata:
+                metadata = type(metadata).objects.select_for_update().get(pk=metadata.pk)
+                metadata_data = {
+                    field: request.data[field]
+                    for field in SHARED_EDITABLE_METADATA_FIELDS
+                    if field in request.data
+                }
+                category_raw = request.data.get("category_id") or request.data.get("category")
+                if category_raw is not None:
+                    cat_pk = category_raw.get("id") if isinstance(category_raw, dict) else category_raw
+                    category = get_object_or_404(
+                        Category,
+                        id=cat_pk,
+                        status=Category.Status.APPROVED,
+                    )
+                    metadata_data["category"] = category.pk
 
-        if "category_id" in request.data:
-            from apps.metadata.models import Category
+                if metadata_data:
+                    metadata_serializer = MetadataSerializer(
+                        metadata,
+                        data=metadata_data,
+                        partial=True,
+                    )
+                    metadata_serializer.is_valid(raise_exception=True)
+                    metadata_serializer.save()
+                    changed_fields.extend(metadata_data.keys())
 
-            category_id = request.data["category_id"]
+                if "language_ids" in request.data:
+                    from apps.metadata.models import Language
+                    metadata.languages.set(
+                        Language.objects.filter(
+                            id__in=request.data["language_ids"],
+                            status=Language.Status.APPROVED,
+                        )
+                    )
+                    changed_fields.append("languages")
 
-            category = get_object_or_404(
-                Category,
-                id=category_id,
-                status=Category.Status.APPROVED,
-            )
+                if "characteristic_ids" in request.data:
+                    from apps.metadata.models import DatasetCharacteristic
+                    metadata.characteristics.set(
+                        DatasetCharacteristic.objects.filter(
+                            id__in=request.data["characteristic_ids"],
+                            status=DatasetCharacteristic.Status.APPROVED,
+                        )
+                    )
+                    changed_fields.append("characteristics")
 
-            metadata_data["category"] = category
-
-    if metadata_data:
-        metadata_serializer = MetadataSerializer(
-            metadata,
-            data=metadata_data,
-            partial=True,
-        )
-        metadata_serializer.is_valid(raise_exception=True)
-        metadata_serializer.save()
-
-        changed_fields.extend(metadata_data.keys())
-
-    if can_edit_metadata and "language_ids" in request.data:
-        from apps.metadata.models import Language
-
-        if hasattr(dataset, "metadata"):
-            dataset.metadata.languages.set(
-                Language.objects.filter(
-                    id__in=request.data["language_ids"],
-                    status=Language.Status.APPROVED,
+        if changed_fields and before_snapshot is not None:
+            from copy import deepcopy
+            from .services.snapshots import generate_metadata_snapshot
+            live_snapshot = generate_metadata_snapshot(dataset)
+            after_snapshot = deepcopy(before_snapshot)
+            direct_correction_paths = {
+                "title": ("title",),
+                "description": ("description",),
+                "keywords": ("keywords",),
+                "sponsor_or_grant": ("citation", "sponsor_or_grant"),
+                "related_resources": ("resources", "related_resources"),
+                "has_header": ("methodology", "has_header"),
+                "has_missing_values": ("methodology", "has_missing_values"),
+                "recommended_data_splits": ("methodology", "recommended_data_splits"),
+                "sensitive_data_disclosure": ("methodology", "sensitive_data_disclosure"),
+                "citation_notes": ("citation", "citation_notes"),
+            }
+            for field in changed_fields:
+                path = direct_correction_paths.get(field)
+                if not path:
+                    continue
+                source = live_snapshot
+                target = after_snapshot
+                for part in path[:-1]:
+                    source = source.get(part, {})
+                    target = target.setdefault(part, {})
+                target[path[-1]] = source.get(path[-1])
+            audited_fields = sorted(set(changed_fields).intersection(direct_correction_paths))
+            if before_snapshot != after_snapshot and audited_fields:
+                MetadataEditAudit.objects.create(
+                    dataset=dataset,
+                    actor=request.user,
+                    changed_fields=audited_fields,
+                    before_snapshot=before_snapshot,
+                    after_snapshot=after_snapshot,
                 )
+
+        if changed_fields:
+            log_activity(
+                user=request.user, action="dataset_metadata_updated",
+                target_object=f"Dataset:{dataset.id}", ip_address=get_client_ip(request),
+                extra={"fields_changed": changed_fields},
             )
-            changed_fields.append("languages")
-
-
-    if can_edit_metadata and "characteristic_ids" in request.data:
-        from apps.metadata.models import DatasetCharacteristic
-
-        if hasattr(dataset, "metadata"):
-            dataset.metadata.characteristics.set(
-                DatasetCharacteristic.objects.filter(
-                    id__in=request.data["characteristic_ids"],
-                    status=DatasetCharacteristic.Status.APPROVED,
-                )
-            )
-
-            changed_fields.append("characteristics")
-
-    if changed_fields:
-        log_activity(
-            user=request.user, action="dataset_metadata_updated",
-            target_object=f"Dataset:{dataset.id}", ip_address=get_client_ip(request),
-            extra={"fields_changed": changed_fields},
-        )
 
     if wants_upload:
         current_file = dataset.files.latest("uploaded_at")
@@ -1309,7 +1375,111 @@ def update_dataset(request, dataset_id):
         new_dataset_file.delete()
         return Response(result, status=202 if result["status"] == "pending_review" else 200)
 
-    return Response({"status": "updated", "fields_changed": changed_fields}, status=200)
+    return Response(
+        DatasetSerializer(dataset, context={"request": request}).data,
+        status=200,
+    )
+
+
+@api_view(["POST", "PATCH"])
+@permission_classes([IsAuthenticated])
+def change_dataset_visibility(request, dataset_id):
+    """
+    Operational metadata update for dataset visibility.
+    Validates visibility transitions, requires a non-empty reason,
+    enforces authorization rules, records audit logs, and applies immediately.
+    """
+    dataset = get_object_or_404(Dataset, pk=dataset_id, is_active=True)
+    new_visibility = request.data.get("visibility")
+    reason = (request.data.get("reason") or "").strip()
+
+    if not new_visibility or new_visibility not in Dataset.Visibility.values:
+        return Response(
+            {"detail": f"visibility must be one of: {', '.join(Dataset.Visibility.values)}."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if dataset.status in (Dataset.Status.PENDING, Dataset.Status.CHANGES_REQUESTED):
+        return Response(
+            {
+                "detail": (
+                    f"Dataset visibility cannot be changed while it is under peer review ({dataset.status}). "
+                    "Wait for reviewer moderation to conclude."
+                )
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    current_visibility = dataset.visibility
+    if new_visibility == current_visibility:
+        return Response(
+            {"detail": f"Dataset visibility is already '{current_visibility}'."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if not reason or len(reason) < 5:
+        return Response(
+            {"detail": "A documented reason is required (at least 5 characters) to change dataset visibility."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    profile = getattr(request.user, "profile", None)
+    is_admin = bool(request.user.is_superuser or request.user.is_staff or (profile and profile.has_role("admin")))
+    is_owner = dataset.owner_id == request.user.id
+    is_coauthor_editor = dataset.contributors.filter(
+        user=request.user,
+        contributor_type=Contributor.ContributorType.CO_AUTHOR,
+        permission="edit",
+    ).exists()
+
+    # Rule: Public -> Private / Restricted requires dataset OWNER or Admin authorization
+    if current_visibility == Dataset.Visibility.PUBLIC:
+        if not (is_owner or is_admin):
+            return Response(
+                {"detail": "Only the dataset owner or an administrator can transition a public dataset to private or restricted."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+    else:
+        # Private <-> Restricted, or Private/Restricted -> Public: Owner, co-author with edit permission, or admin
+        if not (is_owner or is_coauthor_editor or is_admin):
+            return Response(
+                {"detail": "You do not have permission to change this dataset's visibility."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+    with transaction.atomic():
+        dataset = Dataset.objects.select_for_update().get(pk=dataset.pk)
+        old_vis = dataset.visibility
+        dataset.visibility = new_visibility
+        dataset.save(update_fields=["visibility", "updated_at"])
+
+        log_activity(
+            user=request.user,
+            action="dataset_visibility_changed",
+            target_object=f"Dataset:{dataset.id}",
+            ip_address=get_client_ip(request),
+            extra={
+                "from_visibility": old_vis,
+                "to_visibility": new_visibility,
+                "reason": reason,
+                "dataset_title": dataset.title,
+                "is_published": bool(dataset.published_release_id),
+            },
+        )
+
+        if dataset.owner_id != request.user.id:
+            notify(
+                user=dataset.owner,
+                notification_type=Notification.NotificationType.DATASET_APPROVED if new_visibility == Dataset.Visibility.PUBLIC else Notification.NotificationType.SYSTEM_ANNOUNCEMENT,
+                message=f'Visibility for dataset "{dataset.title}" was changed from {old_vis} to {new_visibility} by {request.user.email}. Reason: {reason}',
+                dataset=dataset,
+                link_path=f"/datasets/{dataset.id}",
+            )
+
+    return Response(
+        DatasetSerializer(dataset, context={"request": request}).data,
+        status=status.HTTP_200_OK,
+    )
 
 
 

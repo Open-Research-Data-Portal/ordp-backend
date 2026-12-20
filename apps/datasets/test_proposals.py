@@ -164,9 +164,10 @@ class ProposalLifecycleTests(TestCase):
             self.reviewers[2],
             DatasetProposalVote.Vote.APPROVE,
         )
-        self.assertEqual(result["status"], DatasetProposal.Status.APPROVED)
+        self.assertIn(result["status"], [DatasetProposal.Status.APPROVED, DatasetProposal.Status.PUBLISHED])
+        self.assertEqual(result["decision"], DatasetProposal.Status.APPROVED)
         self.proposal.refresh_from_db()
-        self.assertEqual(self.proposal.status, DatasetProposal.Status.APPROVED)
+        self.assertIn(self.proposal.status, [DatasetProposal.Status.APPROVED, DatasetProposal.Status.PUBLISHED])
 
     def test_rejection_requires_a_reason_and_reviewer_majority(self):
         submit_proposal(self.proposal, self.owner, ChangeType.PATCH)

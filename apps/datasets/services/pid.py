@@ -1,5 +1,11 @@
-import uuid
+import base64
+import json
 import logging
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from datetime import timedelta
 from importlib import import_module
@@ -75,6 +81,253 @@ class MockDOIProvider(DOIRegistrationProvider):
         return result
 
 
+_DOI_PREFIX_PATTERN = re.compile(r"^10\.\d+(?:\.\d+)*$")
+_VALID_DATACITE_EVENTS = {"", "publish", "register", "hide"}
+_TRANSIENT_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+
+
+def _validate_doi_prefix(prefix):
+    cleaned = (prefix or "").strip()
+    if not cleaned:
+        raise PermanentDOIProviderError(
+            "ORDP_DOI_PREFIX must be configured via environment variables."
+        )
+    if not _DOI_PREFIX_PATTERN.match(cleaned):
+        raise PermanentDOIProviderError(
+            f"Invalid numeric DOI prefix '{cleaned}'. Expected format like '10.99999' or '10.xxxxx'."
+        )
+    return cleaned
+
+
+def _lookup_ordp_pid_value(identifier):
+    if identifier.role == ResourceIdentifier.Role.CONCEPT and identifier.dataset_id:
+        return (
+            ResourceIdentifier.objects.filter(
+                dataset_id=identifier.dataset_id,
+                scheme=ResourceIdentifier.Scheme.ORDP,
+                role=ResourceIdentifier.Role.CONCEPT,
+            )
+            .values_list("identifier_value", flat=True)
+            .first()
+        )
+    if identifier.role == ResourceIdentifier.Role.VERSION and identifier.release_id:
+        return (
+            ResourceIdentifier.objects.filter(
+                release_id=identifier.release_id,
+                scheme=ResourceIdentifier.Scheme.ORDP,
+                role=ResourceIdentifier.Role.VERSION,
+            )
+            .values_list("identifier_value", flat=True)
+            .first()
+        )
+    return None
+
+
+def _build_doi_suffix(identifier):
+    ordp_pid = _lookup_ordp_pid_value(identifier)
+    if ordp_pid:
+        return ordp_pid.strip().lower()
+    if identifier.role == ResourceIdentifier.Role.CONCEPT and identifier.dataset_id:
+        return f"ordp-ds-{identifier.dataset_id.hex[:12]}"
+    if identifier.role == ResourceIdentifier.Role.VERSION and identifier.release_id:
+        return f"ordp-rel-{identifier.release_id.hex[:12]}"
+    return f"ordp-{identifier.pk.hex[:12]}"
+
+
+def _default_doi_landing_url(identifier):
+    ordp_pid = _lookup_ordp_pid_value(identifier)
+    if ordp_pid:
+        return _ordp_landing_url(ordp_pid)
+    target_id = (
+        identifier.dataset_id
+        if identifier.role == ResourceIdentifier.Role.CONCEPT
+        else identifier.release_id
+    )
+    return _ordp_landing_url(str(target_id)) if target_id else ""
+
+
+def _parse_datacite_error_detail(raw_body):
+    if not raw_body:
+        return ""
+    try:
+        parsed = json.loads(raw_body)
+    except (TypeError, ValueError):
+        return sanitize_pid_text(raw_body)[:400]
+    errors = parsed.get("errors")
+    if isinstance(errors, list) and errors:
+        parts = []
+        for item in errors[:3]:
+            if isinstance(item, dict):
+                msg = item.get("detail") or item.get("title") or str(item)
+                parts.append(str(msg))
+            else:
+                parts.append(str(item))
+        return sanitize_pid_text("; ".join(parts))[:400]
+    return sanitize_pid_text(raw_body)[:400]
+
+
+class DataCiteDOIProvider(DOIRegistrationProvider):
+    """DataCite REST API provider supporting Test Fabrica and Production via config."""
+
+    def __init__(
+        self,
+        *,
+        prefix=None,
+        api_url=None,
+        repository_id=None,
+        password=None,
+        event=None,
+        timeout=None,
+    ):
+        self.prefix = prefix
+        self.api_url = api_url
+        self.repository_id = repository_id
+        self.password = password
+        self.event = event
+        self.timeout = timeout
+
+    def _resolve_config(self):
+        prefix = _validate_doi_prefix(
+            self.prefix if self.prefix is not None else getattr(settings, "ORDP_DOI_PREFIX", "")
+        )
+        api_url = (
+            self.api_url
+            if self.api_url is not None
+            else getattr(settings, "ORDP_DATACITE_API_URL", "https://api.test.datacite.org")
+        ).strip().rstrip("/")
+        if not api_url.startswith(("https://", "http://")):
+            raise PermanentDOIProviderError(
+                "ORDP_DATACITE_API_URL must start with https:// or http://."
+            )
+        repository_id = (
+            self.repository_id
+            if self.repository_id is not None
+            else getattr(settings, "ORDP_DATACITE_REPOSITORY_ID", "")
+        ).strip()
+        password = (
+            self.password
+            if self.password is not None
+            else getattr(settings, "ORDP_DATACITE_PASSWORD", "")
+        )
+        if not repository_id or not password:
+            raise PermanentDOIProviderError(
+                "DataCite credentials (ORDP_DATACITE_REPOSITORY_ID and ORDP_DATACITE_PASSWORD) must be configured."
+            )
+        event = (
+            self.event
+            if self.event is not None
+            else getattr(settings, "ORDP_DATACITE_EVENT", "publish")
+        ).strip().lower()
+        if event not in _VALID_DATACITE_EVENTS:
+            raise PermanentDOIProviderError(
+                f"Invalid ORDP_DATACITE_EVENT '{event}'. Must be one of: publish, register, hide, or empty."
+            )
+        timeout = (
+            self.timeout
+            if self.timeout is not None
+            else getattr(settings, "ORDP_DATACITE_TIMEOUT", 15.0)
+        )
+        return prefix, api_url, repository_id, password, event, float(timeout)
+
+    def register(self, identifier, *, idempotency_key):
+        from apps.datasets.services.pid_metadata import build_datacite_metadata
+
+        prefix, api_url, repository_id, password, event, timeout = self._resolve_config()
+
+        original_landing_url = identifier.landing_page_url
+        effective_landing_url = original_landing_url or _default_doi_landing_url(identifier)
+        try:
+            if not original_landing_url and effective_landing_url:
+                identifier.landing_page_url = effective_landing_url
+            attributes = build_datacite_metadata(identifier)
+        except ValidationError as exc:
+            raise PermanentDOIProviderError("; ".join(exc.messages)) from exc
+        finally:
+            identifier.landing_page_url = original_landing_url
+
+        doi_value = (identifier.identifier_value or f"{prefix}/{_build_doi_suffix(identifier)}").strip().lower()
+        if not doi_value.startswith(f"{prefix}/"):
+            raise PermanentDOIProviderError(
+                f"Identifier '{doi_value}' does not match configured prefix '{prefix}'."
+            )
+
+        attributes["prefix"] = prefix
+        attributes["doi"] = doi_value
+        if event:
+            attributes["event"] = event
+
+        request_payload = {
+            "data": {
+                "id": doi_value,
+                "type": "dois",
+                "attributes": attributes,
+            }
+        }
+        encoded_doi = urllib.parse.quote(doi_value, safe="/")
+        endpoint = f"{api_url}/dois/{encoded_doi}"
+        auth_token = base64.b64encode(f"{repository_id}:{password}".encode("utf-8")).decode("ascii")
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(request_payload).encode("utf-8"),
+            method="PUT",
+            headers={
+                "Content-Type": "application/vnd.api+json",
+                "Accept": "application/vnd.api+json",
+                "Authorization": f"Basic {auth_token}",
+                "User-Agent": "ORDP-DataCite-Client/1.0",
+            },
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                status_code = response.status
+                raw_body = response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            raw_error = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            detail = _parse_datacite_error_detail(raw_error) or str(exc.reason or exc.code)
+            if exc.code in _TRANSIENT_HTTP_STATUSES:
+                raise TransientDOIProviderError(
+                    f"DataCite temporary error ({exc.code}): {detail}"
+                ) from exc
+            raise PermanentDOIProviderError(
+                f"DataCite rejected DOI registration ({exc.code}): {detail}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise TransientDOIProviderError(
+                f"DataCite network error: {sanitize_pid_text(exc)}"
+            ) from exc
+
+        if status_code not in (200, 201):
+            raise TransientDOIProviderError(
+                f"Unexpected DataCite HTTP status {status_code}."
+            )
+
+        try:
+            response_json = json.loads(raw_body) if raw_body else {}
+        except ValueError as exc:
+            raise PermanentDOIProviderError(
+                "DataCite returned malformed JSON response."
+            ) from exc
+
+        data = response_json.get("data") or {}
+        resp_attrs = data.get("attributes") or {}
+        assigned_doi = (resp_attrs.get("doi") or data.get("id") or doi_value).strip().lower()
+        if not assigned_doi.startswith(f"{prefix}/"):
+            raise PermanentDOIProviderError(
+                f"DataCite returned DOI '{assigned_doi}' outside configured prefix '{prefix}'."
+            )
+        assigned_url = (resp_attrs.get("url") or effective_landing_url or "").strip()
+        return RegistrationResult(
+            identifier_value=assigned_doi,
+            landing_page_url=assigned_url,
+            response_summary={
+                "provider_reference": str(data.get("id") or assigned_doi)[:255],
+                "datacite_state": str(resp_attrs.get("state") or "")[:64],
+                "api_url": api_url,
+            },
+        )
+
+
 def get_doi_provider(provider_name=None):
     provider_class = getattr(settings, "ORDP_DOI_PROVIDER_CLASS", "")
     if provider_class:
@@ -86,9 +339,11 @@ def get_doi_provider(provider_name=None):
             raise PermanentDOIProviderError(
                 "The configured DOI provider could not be loaded."
             ) from exc
-    provider_name = provider_name or getattr(settings, "ORDP_DOI_PROVIDER", "mock")
+    provider_name = (provider_name or getattr(settings, "ORDP_DOI_PROVIDER", "mock")).strip().lower()
     if provider_name == "mock":
         return MockDOIProvider()
+    if provider_name in {"datacite", "datacite_test", "datacite_fabrica"}:
+        return DataCiteDOIProvider()
     raise PermanentDOIProviderError(f"DOI provider '{provider_name}' is not installed.")
 
 
@@ -117,24 +372,52 @@ def _audit_ordp_pid_assignment(identifier, resource_id):
     )
 
 
+def _generate_ordp_concept_value(locked_dataset):
+    from django.db import connection
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT nextval('datasets_ordp_accession_seq')")
+            seq = cursor.fetchone()[0]
+            return f"ORDP-DS-{seq}"
+    except Exception:
+        return f"ORDP-DS-{locked_dataset.pk.hex.upper()}"
+
+
+def _generate_ordp_version_value(locked_release, concept=None):
+    if concept and concept.identifier_value:
+        cval = concept.identifier_value
+        if cval.startswith("ORDP-DS-"):
+            accession_suffix = cval[len("ORDP-DS-"):]
+            return f"ORDP-REL-{accession_suffix}.v{locked_release.version}"
+    return f"ORDP-REL-{locked_release.pk.hex.upper()}"
+
+
 def ensure_ordp_concept_identifier(dataset, *, creation_source="publication"):
     """Ensure the one immutable ORDP Concept PID for a published dataset."""
     with transaction.atomic():
         locked_dataset = Dataset.objects.select_for_update().get(pk=dataset.pk)
         if locked_dataset.status != Dataset.Status.PUBLISHED:
             raise ValidationError("ORDP Concept PIDs can only be assigned to published datasets.")
-        concept_value = f"ORDP-DS-{locked_dataset.pk.hex.upper()}"
-        concept, created = ResourceIdentifier.objects.get_or_create(
+        
+        concept = ResourceIdentifier.objects.filter(
             dataset_id=locked_dataset.pk,
             scheme=ResourceIdentifier.Scheme.ORDP,
             role=ResourceIdentifier.Role.CONCEPT,
-            defaults={
-                "identifier_value": concept_value,
-                "registration_status": ResourceIdentifier.RegistrationStatus.NOT_REQUESTED,
-                "landing_page_url": _ordp_landing_url(concept_value),
-                "creation_source": creation_source,
-            },
-        )
+        ).first()
+        created = False
+        if concept is None:
+            concept_value = _generate_ordp_concept_value(locked_dataset)
+            concept, created = ResourceIdentifier.objects.get_or_create(
+                dataset_id=locked_dataset.pk,
+                scheme=ResourceIdentifier.Scheme.ORDP,
+                role=ResourceIdentifier.Role.CONCEPT,
+                defaults={
+                    "identifier_value": concept_value,
+                    "registration_status": ResourceIdentifier.RegistrationStatus.NOT_REQUESTED,
+                    "landing_page_url": _ordp_landing_url(concept_value),
+                    "creation_source": creation_source,
+                },
+            )
         if created:
             _audit_ordp_pid_assignment(concept, locked_dataset.pk)
         return concept
@@ -150,20 +433,27 @@ def ensure_ordp_release_identifiers(release):
         locked_release = DatasetRelease.objects.select_for_update(of=("self",)).select_related("base_release").get(pk=release.pk)
         if locked_release.status not in {DatasetRelease.Status.PUBLISHED, DatasetRelease.Status.WITHDRAWN}:
             raise ValidationError("ORDP PIDs can only be assigned to published releases.")
-        version_value = f"ORDP-REL-{locked_release.pk.hex.upper()}"
 
         concept = ensure_ordp_concept_identifier(dataset)
-        version, version_created = ResourceIdentifier.objects.get_or_create(
+        version = ResourceIdentifier.objects.filter(
             release_id=locked_release.pk,
             scheme=ResourceIdentifier.Scheme.ORDP,
             role=ResourceIdentifier.Role.VERSION,
-            defaults={
-                "identifier_value": version_value,
-                "registration_status": ResourceIdentifier.RegistrationStatus.NOT_REQUESTED,
-                "landing_page_url": _ordp_landing_url(version_value),
-                "creation_source": "publication",
-            },
-        )
+        ).first()
+        version_created = False
+        if version is None:
+            version_value = _generate_ordp_version_value(locked_release, concept)
+            version, version_created = ResourceIdentifier.objects.get_or_create(
+                release_id=locked_release.pk,
+                scheme=ResourceIdentifier.Scheme.ORDP,
+                role=ResourceIdentifier.Role.VERSION,
+                defaults={
+                    "identifier_value": version_value,
+                    "registration_status": ResourceIdentifier.RegistrationStatus.NOT_REQUESTED,
+                    "landing_page_url": _ordp_landing_url(version_value),
+                    "creation_source": "publication",
+                },
+            )
         if version_created:
             _audit_ordp_pid_assignment(version, locked_release.pk)
         ResourceRelationship.objects.get_or_create(
@@ -224,6 +514,13 @@ def ensure_release_identifiers(release):
     if policy == "disabled":
         return ordp_concept, ordp_version
 
+    concept_landing_url = (
+        ordp_concept.landing_page_url or _ordp_landing_url(ordp_concept.identifier_value)
+    )
+    version_landing_url = (
+        ordp_version.landing_page_url or _ordp_landing_url(ordp_version.identifier_value)
+    )
+
     concept = version = None
     if policy in {"dataset_only", "dataset_and_release"}:
         concept, _ = ResourceIdentifier.objects.get_or_create(
@@ -232,6 +529,7 @@ def ensure_release_identifiers(release):
             role=ResourceIdentifier.Role.CONCEPT,
             defaults={
                 "provider": provider_name,
+                "landing_page_url": concept_landing_url,
                 "registration_status": ResourceIdentifier.RegistrationStatus.PENDING,
             },
         )
@@ -242,19 +540,31 @@ def ensure_release_identifiers(release):
             role=ResourceIdentifier.Role.VERSION,
             defaults={
                 "provider": provider_name,
+                "landing_page_url": version_landing_url,
                 "registration_status": ResourceIdentifier.RegistrationStatus.PENDING,
             },
         )
 
-    for identifier in (concept, version):
+    for identifier, expected_landing_url in (
+        (concept, concept_landing_url),
+        (version, version_landing_url),
+    ):
         if identifier is None:
             continue
         changed_fields = []
-        if identifier.provider in ("", "unconfigured") and (
-            identifier.registration_status != ResourceIdentifier.RegistrationStatus.REGISTERED
+        if identifier.registration_status != ResourceIdentifier.RegistrationStatus.REGISTERED and (
+            identifier.provider in ("", "unconfigured")
+            or (identifier.provider == "mock" and provider_name != "mock")
         ):
             identifier.provider = provider_name
             changed_fields.append("provider")
+        if (
+            not identifier.landing_page_url
+            and expected_landing_url
+            and identifier.registration_status != ResourceIdentifier.RegistrationStatus.REGISTERED
+        ):
+            identifier.landing_page_url = expected_landing_url
+            changed_fields.append("landing_page_url")
         if identifier.registration_status == ResourceIdentifier.RegistrationStatus.NOT_REQUESTED:
             identifier.registration_status = ResourceIdentifier.RegistrationStatus.PENDING
             changed_fields.append("registration_status")
@@ -558,14 +868,22 @@ def _finish_registration(event_id, worker_id, identifier, attempt, result=None, 
                 identifier.landing_page_url = result.landing_page_url or ""
                 identifier.registration_status = ResourceIdentifier.RegistrationStatus.REGISTERED
                 identifier.registered_at = identifier.registered_at or now
+                safe_summary = _safe_response_summary(result, value)
+                if isinstance(result.response_summary, dict):
+                    provider_info = {
+                        k: v for k, v in result.response_summary.items()
+                        if k in {"provider_reference", "datacite_state", "api_url"} and v
+                    }
+                    if provider_info:
+                        identifier.provider_info = {**(identifier.provider_info or {}), **provider_info}
                 attempt.status = DOIRegistrationAttempt.Status.SUCCEEDED
-                attempt.response_summary = _safe_response_summary(result, value)
+                attempt.response_summary = safe_summary
                 try:
                     with transaction.atomic():
                         attempt.save(update_fields=["status", "response_summary"])
                         identifier.save(update_fields=[
                             "identifier_value", "landing_page_url", "registration_status",
-                            "registered_at", "updated_at",
+                            "registered_at", "provider_info", "updated_at",
                         ])
                 except (ValidationError, IntegrityError):
                     error = PermanentDOIProviderError(

@@ -21,20 +21,51 @@ def backfill_legacy_baseline_releases(*, dataset_id=None, dry_run=False):
         "would_create_count": 0,
         "skipped_count": 0,
         "unverifiable_dataset_ids": [],
-        "eligible_dataset_ids": [],
+        "eligible_datasets": [],
         "already_baselined_ids": [],
+        "version_discrepancies": [],
+        "remediation_report": [],
         "errors": [],
     }
 
     for dataset in queryset.iterator():
+        legacy_version = dataset.version or 1
+        expected_semver = f"{legacy_version}.0.0"
+
         if dataset.published_release_id:
+            release = dataset.published_release
+            if release and release.version != expected_semver:
+                discrepancy = {
+                    "dataset_id": str(dataset.pk),
+                    "title": dataset.title,
+                    "legacy_version": legacy_version,
+                    "existing_v2_version": release.version,
+                    "action": "preserved_existing_release",
+                    "remediation": (
+                        f"Dataset has legacy version {legacy_version} but V2 release {release.version}. "
+                        "Preserved existing release. Administrative remediation advised."
+                    ),
+                }
+                result["version_discrepancies"].append(discrepancy)
+                result["remediation_report"].append(discrepancy)
             result["already_baselined_ids"].append(str(dataset.pk))
             result["skipped_count"] += 1
             continue
+
         try:
             locked_files = list(dataset.files.select_related("stored_object").order_by("uploaded_at", "id"))
             if not locked_files:
-                raise StorageVerificationError("Dataset has no legacy files to baseline.")
+                remediation = {
+                    "dataset_id": str(dataset.pk),
+                    "title": dataset.title,
+                    "legacy_version": legacy_version,
+                    "action": "unbaselined_zero_files",
+                    "reason": "Dataset has zero verified files. Cannot establish baseline release without files.",
+                    "remediation": "Requires files to be uploaded or dataset status reviewed before baselining.",
+                }
+                result["unverifiable_dataset_ids"].append(str(dataset.pk))
+                result["remediation_report"].append(remediation)
+                continue
 
             for legacy_file in locked_files:
                 stored_object = legacy_file.stored_object
@@ -60,9 +91,17 @@ def backfill_legacy_baseline_releases(*, dataset_id=None, dry_run=False):
                     stored_object, update_timestamp=not dry_run
                 )
 
+            eligible_entry = {
+                "dataset_id": str(dataset.pk),
+                "title": dataset.title,
+                "legacy_version": legacy_version,
+                "target_semver": expected_semver,
+                "file_count": len(locked_files),
+            }
+
             if dry_run:
                 result["would_create_count"] += 1
-                result["eligible_dataset_ids"].append(str(dataset.pk))
+                result["eligible_datasets"].append(eligible_entry)
                 continue
 
             with transaction.atomic():
@@ -74,15 +113,25 @@ def backfill_legacy_baseline_releases(*, dataset_id=None, dry_run=False):
                     current,
                     published_by=current.owner,
                     require_verified=True,
+                    initial_version=(legacy_version, 0, 0),
                 )
-                if release.version != "1.0.0":
+                if release.version != expected_semver:
                     raise PublicationError(
-                        f"Expected V2 baseline 1.0.0, got {release.version}."
+                        f"Expected V2 baseline {expected_semver}, got {release.version}."
                     )
                 result["created_count"] += 1
-                result["eligible_dataset_ids"].append(str(dataset.pk))
+                result["eligible_datasets"].append(eligible_entry)
         except (StorageVerificationError, PublicationError, OSError, ValueError) as exc:
+            err_entry = {
+                "dataset_id": str(dataset.pk),
+                "title": dataset.title,
+                "legacy_version": legacy_version,
+                "action": "unverifiable",
+                "reason": str(exc),
+                "remediation": "Storage or integrity error during verification. Manual inspection required.",
+            }
             result["unverifiable_dataset_ids"].append(str(dataset.pk))
+            result["remediation_report"].append(err_entry)
             result["errors"].append(f"{dataset.pk}: {exc}")
 
     return result

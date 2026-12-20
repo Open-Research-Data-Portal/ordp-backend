@@ -21,6 +21,7 @@ urlpatterns = [
     path("<uuid:dataset_id>/identifiers/", views.dataset_identifiers, name="dataset-identifiers"),
     path("<uuid:dataset_id>/", views.dataset_detail, name="dataset-detail"),
     path("<uuid:dataset_id>/update/", views.update_dataset, name="dataset-update"),
+    path("<uuid:dataset_id>/visibility/", views.change_dataset_visibility, name="dataset-change-visibility"),
     path("<uuid:dataset_id>/propose-revision/", views.propose_revision, name="propose-revision"),
     path("revision-requests/<uuid:request_id>/decide/", views.decide_revision_request, name="revision-request-decide"),
     path("<uuid:dataset_id>/versions/", views.dataset_versions, name="dataset-versions"),
@@ -81,7 +82,10 @@ urlpatterns += [
     path("proposals/<uuid:proposal_id>/edit/", v2_views.edit_proposal_view, name="v2-proposal-edit"),
     path("proposals/<uuid:proposal_id>/request-changes/", v2_views.request_changes_proposal_view, name="v2-proposal-request-changes"),
     path("proposals/<uuid:proposal_id>/vote/", v2_views.vote_proposal_view, name="v2-proposal-vote"),
+    path("proposals/<uuid:proposal_id>/resolve-tie/", v2_views.resolve_proposal_tie_view, name="v2-proposal-resolve-tie"),
     path("proposals/<uuid:proposal_id>/publish/", v2_views.publish_proposal_view, name="v2-proposal-publish"),
+    path("proposals/<uuid:proposal_id>/rebase/", v2_views.rebase_stale_proposal_view, name="v2-proposal-rebase"),
+    path("proposals/<uuid:proposal_id>/comparison/", v2_views.proposal_comparison_view, name="v2-proposal-comparison"),
     path("<uuid:dataset_id>/proposals/<uuid:proposal_id>/files/", v2_views.add_proposal_file_view, name="v2-proposal-file-add"),
     path("<uuid:dataset_id>/proposals/<uuid:proposal_id>/upload/init/", v2_views.init_proposal_upload_view, name="v2-proposal-upload-init"),
     path("<uuid:dataset_id>/proposals/<uuid:proposal_id>/upload/complete/<str:upload_session_id>/", v2_views.complete_proposal_upload_view, name="v2-proposal-upload-complete"),
@@ -89,7 +93,9 @@ urlpatterns += [
     path("<uuid:dataset_id>/proposals/<uuid:proposal_id>/files/<uuid:logical_file_id>/remove/", v2_views.remove_proposal_file_view, name="v2-proposal-file-remove"),
     path("<uuid:dataset_id>/metadata-audit/", v2_views.metadata_audit_history_view, name="v2-metadata-audit-history"),
     path("<uuid:dataset_id>/releases/", v2_views.release_history_view, name="v2-release-history"),
+    path("<uuid:dataset_id>/releases/compare/", v2_views.release_compare_view, name="v2-release-compare"),
     path("<uuid:dataset_id>/releases/<uuid:release_id>/", v2_views.release_detail_view, name="v2-release-detail"),
+    path("<uuid:dataset_id>/releases/<uuid:release_id>/withdraw/", v2_views.withdraw_release_view, name="v2-release-withdraw"),
     path("<uuid:dataset_id>/releases/<uuid:release_id>/files/<uuid:logical_file_id>/download/", v2_views.release_file_download_view, name="v2-release-file-download"),
 ]
 
@@ -99,5 +105,5 @@ from . import pid_views
 urlpatterns += [
     path("<uuid:dataset_id>/releases/<uuid:release_id>/identifiers/", pid_views.release_identifiers, name="release-identifiers"),
     path("<uuid:dataset_id>/relationships/", pid_views.resource_relationships, name="dataset-resource-relationships"),
-    path("id/<str:pid>/", pid_views.resolve_pid, name="ordp-pid-resolver"),
+    path("id/<path:pid>/", pid_views.resolve_pid, name="ordp-pid-resolver"),
 ]

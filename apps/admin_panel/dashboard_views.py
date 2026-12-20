@@ -193,7 +193,15 @@ def reviewer_overview(request):
         .count()
     )
 
-    from apps.datasets.models import PendingContentUpdateVote, RevisionRequest, RevisionRequestVote
+    from apps.datasets.models import (
+        PendingContentUpdateVote, RevisionRequest, RevisionRequestVote,
+        DatasetProposal, DatasetProposalVote,
+    )
+
+    voted_proposal_ids = DatasetProposalVote.objects.filter(reviewer=user).values_list("proposal_id", flat=True)
+    proposals_pending = DatasetProposal.objects.filter(
+        status=DatasetProposal.Status.PENDING_REVIEW,
+    ).exclude(id__in=voted_proposal_ids).exclude(submitted_by=user).count()
 
     voted_update_ids = PendingContentUpdateVote.objects.filter(reviewer=user).values_list("update_id", flat=True)
     content_updates_pending = PendingContentUpdate.objects.filter(
@@ -228,6 +236,7 @@ def reviewer_overview(request):
     )
     return Response({
         "assigned_datasets_pending": assigned_pending,
+        "proposals_awaiting_my_vote": proposals_pending,
         "content_updates_pending": content_updates_pending,
         "revision_requests_awaiting_my_vote": revision_requests_pending,
         "access_requests_awaiting_my_vote": access_requests_pending,

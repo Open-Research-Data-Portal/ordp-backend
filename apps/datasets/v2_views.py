@@ -2,10 +2,11 @@
 import os
 import uuid
 
+from django.db import models
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
 
 from apps.accounts.permissions import IsReviewerOrAdmin
@@ -16,14 +17,19 @@ from apps.datasets.models import (
     Contributor, ChangeType, DatasetProposalActivity,
 )
 from apps.datasets.permissions import can_access_private_dataset
+from apps.datasets.services.change_classification import (
+    classify_proposal, _flatten, _MISSING,
+)
 from apps.datasets.services.proposals import (
     ProposalLifecycleError, UnauthorizedProposalReviewerError,
     submit_proposal, submit_proposal_vote, cancel_proposal,
     request_proposal_changes, resubmit_requested_proposal, update_draft_proposal,
+    rebase_stale_proposal,
 )
 from apps.datasets.services.publication import (
     PublicationError, create_dataset_proposal, publish_proposal,
     add_proposal_file, replace_proposal_file, remove_proposal_file,
+    materialize_proposed_metadata, withdraw_release, ReleaseAlreadyWithdrawnError,
 )
 from apps.datasets.services.assembly import finalize_upload, session_dir, UploadTooLargeError, MissingChunksError
 
@@ -36,6 +42,12 @@ def _parse_uuid(value):
 
 
 def _can_submit_proposal(user, dataset):
+    if not user or not getattr(user, "is_authenticated", False):
+        return False, None
+    profile = getattr(user, "profile", None)
+    is_admin = bool(user.is_superuser or user.is_staff or (profile and profile.has_role("admin")))
+    if is_admin:
+        return True, (DatasetProposal.Source.OWNER_EDIT if dataset.is_owned_by(user) else DatasetProposal.Source.REVISION_REQUEST)
     if dataset.is_owned_by(user):
         return True, DatasetProposal.Source.OWNER_EDIT
     contributor = Contributor.objects.filter(dataset=dataset, user=user).first()
@@ -44,25 +56,31 @@ def _can_submit_proposal(user, dataset):
     from apps.datasets.services.revisions import has_revision_permission
     if has_revision_permission(dataset, user):
         return True, DatasetProposal.Source.REVISION_REQUEST
+    if dataset.visibility == Dataset.Visibility.PUBLIC and dataset.status in (Dataset.Status.PUBLISHED, Dataset.Status.APPROVED):
+        return True, DatasetProposal.Source.REVISION_REQUEST
     return False, None
 
 
 def _can_edit_proposal(user, proposal):
-    if proposal.submitted_by_id != user.pk:
+    if not user or not getattr(user, "is_authenticated", False):
         return False
-    allowed, _ = _can_submit_proposal(user, proposal.dataset)
-    if allowed:
+    dataset = proposal.dataset
+    profile = getattr(user, "profile", None)
+    is_admin = bool(user.is_superuser or user.is_staff or (profile and profile.has_role("admin")))
+    if proposal.status == DatasetProposal.Status.DRAFT:
+        if proposal.submitted_by_id:
+            return proposal.submitted_by_id == user.pk
+        return dataset.is_owned_by(user) or is_admin
+    if proposal.submitted_by_id and proposal.submitted_by_id == user.pk:
         return True
-    return (
-        proposal.source == DatasetProposal.Source.REVISION_REQUEST
-        and proposal.activity.filter(action__in=[
-            DatasetProposalActivity.Action.SUBMITTED,
-            DatasetProposalActivity.Action.RESUBMITTED,
-        ]).exists()
-    )
+    if not proposal.submitted_by_id and dataset.is_owned_by(user):
+        return True
+    return is_admin
 
 
 def _can_read_dataset(user, dataset):
+    if dataset.visibility == Dataset.Visibility.PUBLIC and dataset.status in (Dataset.Status.PUBLISHED, Dataset.Status.WITHDRAWN):
+        return True
     if dataset.visibility == Dataset.Visibility.PRIVATE:
         return can_access_private_dataset(user, dataset)
     from apps.sharing.services import user_can_access_dataset
@@ -111,6 +129,17 @@ def _release_payload(release, *, include_snapshot=True):
             "registration_status": item.related_identifier.registration_status,
         },
     } for item in relationships]
+    version_doi_entry = next((i for i in identifiers if i["scheme"] == "doi" and i["role"] == "version"), None)
+    registered_version_doi = (
+        version_doi_entry["identifier_value"]
+        if version_doi_entry and version_doi_entry["registration_status"] == "registered"
+        else None
+    )
+    version_doi_url = None
+    if registered_version_doi:
+        from django.conf import settings as django_settings
+        resolver_base = getattr(django_settings, "ORDP_DOI_RESOLVER_BASE_URL", "https://doi.org").strip().rstrip("/") or "https://doi.org"
+        version_doi_url = f"{resolver_base}/{registered_version_doi}"
     payload = {
         "id": str(release.id),
         "dataset_id": str(release.dataset_id),
@@ -129,6 +158,10 @@ def _release_payload(release, *, include_snapshot=True):
         "identifiers": identifiers,
         "identifier_relationships": relationship_payload,
         "attributions": attributions,
+        "ordp_version_pid": next((i["identifier_value"] for i in identifiers if i["scheme"] == "ordp" and i["role"] == "version"), None),
+        "doi": registered_version_doi,
+        "doi_status": version_doi_entry["registration_status"] if version_doi_entry else "not_configured",
+        "doi_url": version_doi_url,
     }
     if include_snapshot:
         payload["metadata_snapshot"] = release.metadata_snapshot
@@ -137,9 +170,30 @@ def _release_payload(release, *, include_snapshot=True):
     return payload
 
 
-@api_view(["POST"])
+def _list_proposals_for_dataset(request, dataset_id):
+    """Internal helper — not decorated with @api_view to avoid double-wrapping DRF requests."""
+    dataset = get_object_or_404(Dataset, pk=dataset_id, is_active=True)
+    profile = getattr(request.user, "profile", None)
+    is_reviewer_or_admin = bool(profile and profile.has_role("reviewer", "admin"))
+
+    # Draft proposals are strictly private to the user who created them
+    draft_q = models.Q(status=DatasetProposal.Status.DRAFT, submitted_by=request.user)
+    submitted_q = ~models.Q(status=DatasetProposal.Status.DRAFT)
+    if not (is_reviewer_or_admin or dataset.is_owned_by(request.user)):
+        submitted_q &= models.Q(submitted_by=request.user)
+
+    proposals = dataset.proposals.filter(draft_q | submitted_q)
+    proposals = proposals.select_related("base_release", "submitted_by").prefetch_related(
+        "files", "votes", "activity__actor__profile"
+    )
+    return Response([_proposal_payload(item) for item in proposals])
+
+
+@api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def create_proposal_view(request, dataset_id):
+    if request.method == "GET":
+        return _list_proposals_for_dataset(request, dataset_id)
     dataset = get_object_or_404(Dataset, pk=dataset_id, is_active=True)
     can_submit, source = _can_submit_proposal(request.user, dataset)
     if not can_submit:
@@ -183,7 +237,9 @@ def create_proposal_view(request, dataset_id):
             release_notes=release_notes.strip(),
         )
     except (PublicationError, ValueError) as exc:
-        return Response({"detail": str(exc)}, status=400)
+        msg = str(exc)
+        status_code = 409 if "already has an active proposal" in msg else 400
+        return Response({"detail": msg}, status=status_code)
     return Response({
         "id": str(proposal.id),
         "dataset_id": str(dataset.id),
@@ -255,14 +311,7 @@ def _proposal_payload(proposal):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def dataset_proposals_view(request, dataset_id):
-    dataset = get_object_or_404(Dataset, pk=dataset_id, is_active=True)
-    profile = getattr(request.user, "profile", None)
-    is_reviewer_or_admin = bool(profile and profile.has_role("reviewer", "admin"))
-    is_submitter = dataset.proposals.filter(submitted_by=request.user).exists()
-    if not dataset.is_owned_by(request.user) and not is_reviewer_or_admin and not is_submitter:
-        return Response({"detail": "You cannot view proposals for this dataset."}, status=403)
-    proposals = dataset.proposals.select_related("base_release", "submitted_by").prefetch_related("files", "votes", "activity__actor__profile")
-    return Response([_proposal_payload(item) for item in proposals])
+    return _list_proposals_for_dataset(request, dataset_id)
 
 
 @api_view(["GET"])
@@ -273,13 +322,22 @@ def proposal_detail_view(request, proposal_id):
         pk=proposal_id,
     )
     profile = getattr(request.user, "profile", None)
-    is_reviewer_or_admin = bool(profile and profile.has_role("reviewer", "admin"))
-    if (
-        proposal.submitted_by_id != request.user.pk
-        and not proposal.dataset.is_owned_by(request.user)
-        and not is_reviewer_or_admin
-    ):
-        return Response({"detail": "You cannot view this proposal."}, status=403)
+    is_admin = bool(request.user.is_superuser or request.user.is_staff or (profile and profile.has_role("admin")))
+    is_reviewer_or_admin = bool(is_admin or (profile and profile.has_role("reviewer")))
+    if proposal.status == DatasetProposal.Status.DRAFT:
+        can_view_draft = (
+            proposal.submitted_by_id == request.user.pk
+            or (not proposal.submitted_by_id and (proposal.dataset.is_owned_by(request.user) or is_admin))
+        )
+        if not can_view_draft:
+            return Response({"detail": "You cannot view this draft."}, status=403)
+    else:
+        if (
+            proposal.submitted_by_id != request.user.pk
+            and not proposal.dataset.is_owned_by(request.user)
+            and not is_reviewer_or_admin
+        ):
+            return Response({"detail": "You cannot view this proposal."}, status=403)
     return Response(_proposal_payload(proposal))
 
 
@@ -302,10 +360,20 @@ def cancel_proposal_view(request, proposal_id):
 @permission_classes([IsAuthenticated])
 def submit_proposal_view(request, proposal_id):
     proposal = get_object_or_404(DatasetProposal.objects.select_related("dataset"), pk=proposal_id)
+    if proposal.submitted_by_id != request.user.pk:
+        profile = getattr(request.user, "profile", None)
+        is_admin_or_owner = proposal.dataset.is_owned_by(request.user) or request.user.is_superuser or request.user.is_staff or (profile and profile.has_role("admin"))
+        if not proposal.submitted_by_id and is_admin_or_owner:
+            proposal.submitted_by = request.user
+            proposal.save(update_fields=["submitted_by"])
+        elif not is_admin_or_owner:
+            return Response({"detail": "Only the proposal submitter or dataset owner can submit this proposal."}, status=403)
     try:
         submitted = submit_proposal(proposal, request.user)
     except (ProposalLifecycleError, UnauthorizedProposalReviewerError, PublicationError, ValueError) as exc:
-        return Response({"detail": str(exc)}, status=400)
+        msg = str(exc)
+        status_code = 409 if ("undergoing review" in msg.lower() or "active proposal" in msg.lower() or "already has a proposal" in msg.lower()) else 400
+        return Response({"detail": msg}, status=status_code)
     return Response({
         "id": str(submitted.id),
         "status": submitted.status,
@@ -392,10 +460,27 @@ def vote_proposal_view(request, proposal_id):
             request.user,
             request.data.get("vote"),
             reason=request.data.get("reason", ""),
+            auto_publish=True,
         )
     except (ProposalLifecycleError, UnauthorizedProposalReviewerError, ValueError) as exc:
         return Response({"detail": str(exc)}, status=400)
     return Response(result)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def resolve_proposal_tie_view(request, proposal_id):
+    proposal = get_object_or_404(DatasetProposal, pk=proposal_id)
+    from apps.datasets.services.proposals import resolve_proposal_tie
+    decision = request.data.get("decision")
+    reason = request.data.get("reason", "")
+    auto_publish = bool(request.data.get("auto_publish", False))
+    try:
+        result = resolve_proposal_tie(proposal, request.user, decision, reason, auto_publish=auto_publish)
+    except (ProposalLifecycleError, UnauthorizedProposalReviewerError, ValueError) as exc:
+        return Response({"detail": str(exc)}, status=400)
+    return Response(result)
+
 
 
 @api_view(["POST"])
@@ -406,7 +491,9 @@ def publish_proposal_view(request, proposal_id):
     try:
         release = publish_proposal(proposal, request.user, final_change_type)
     except (PublicationError, ValueError) as exc:
-        return Response({"detail": str(exc)}, status=400)
+        msg = str(exc)
+        status_code = 409 if "already has an active proposal" in msg else 400
+        return Response({"detail": msg}, status=status_code)
     return Response(_release_payload(release), status=201)
 
 
@@ -570,7 +657,7 @@ def metadata_audit_history_view(request, dataset_id):
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
 def release_history_view(request, dataset_id):
     dataset = get_object_or_404(Dataset, pk=dataset_id, is_active=True)
     if not _can_read_dataset(request.user, dataset):
@@ -582,7 +669,7 @@ def release_history_view(request, dataset_id):
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
 def release_detail_view(request, dataset_id, release_id):
     dataset = get_object_or_404(Dataset, pk=dataset_id, is_active=True)
     if not _can_read_dataset(request.user, dataset):
@@ -596,7 +683,7 @@ def release_detail_view(request, dataset_id, release_id):
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
 def release_file_download_view(request, dataset_id, release_id, logical_file_id):
     """Stream a verified file from the selected immutable release manifest."""
     from django.http import FileResponse
@@ -672,3 +759,366 @@ def pid_metadata_view(request, dataset_id, identifier_id):
         "registered": identifier.registration_status == ResourceIdentifier.RegistrationStatus.REGISTERED,
         "attributes": attributes,
     })
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def rebase_stale_proposal_view(request, proposal_id):
+    """Create a new DRAFT proposal rebased onto the current published release,
+    copying metadata and new files from the now-stale proposal."""
+    proposal = get_object_or_404(DatasetProposal, pk=proposal_id)
+    try:
+        new_proposal = rebase_stale_proposal(proposal, request.user)
+    except UnauthorizedProposalReviewerError as exc:
+        return Response({"detail": str(exc)}, status=403)
+    except ProposalLifecycleError as exc:
+        return Response({"detail": str(exc)}, status=400)
+    return Response(
+        {"id": str(new_proposal.pk), "status": new_proposal.status},
+        status=201,
+    )
+
+
+def _build_metadata_diff(before_snapshot, after_snapshot):
+    before = _flatten(before_snapshot or {})
+    after = _flatten(after_snapshot or {})
+    all_paths = sorted(set(before) | set(after))
+    items = []
+    for path in all_paths:
+        val_before = before.get(path, _MISSING)
+        val_after = after.get(path, _MISSING)
+        if val_before != val_after:
+            if val_before is _MISSING:
+                change_type = "added"
+                prev_val = None
+                prop_val = val_after
+            elif val_after is _MISSING:
+                change_type = "removed"
+                prev_val = val_before
+                prop_val = None
+            else:
+                change_type = "modified"
+                prev_val = val_before
+                prop_val = val_after
+            items.append({
+                "path": path,
+                "previous": prev_val,
+                "proposed": prop_val,
+                "change_type": change_type,
+            })
+    return items
+
+
+def _build_file_diff(base_files_dict, target_files_dict):
+    base_ids = set(base_files_dict)
+    target_ids = set(target_files_dict)
+
+    added = []
+    removed = []
+    replaced = []
+    unchanged = []
+
+    for fid in sorted(target_ids - base_ids):
+        obj = target_files_dict[fid]
+        added.append({
+            "logical_file_id": fid,
+            "filename": obj.get("filename"),
+            "file_size": obj.get("file_size"),
+            "file_type": obj.get("file_type"),
+            "checksum_sha256": obj.get("checksum_sha256"),
+        })
+
+    for fid in sorted(base_ids - target_ids):
+        obj = base_files_dict[fid]
+        removed.append({
+            "logical_file_id": fid,
+            "filename": obj.get("filename"),
+            "file_size": obj.get("file_size"),
+            "file_type": obj.get("file_type"),
+            "checksum_sha256": obj.get("checksum_sha256"),
+        })
+
+    for fid in sorted(base_ids & target_ids):
+        base_obj = base_files_dict[fid]
+        target_obj = target_files_dict[fid]
+        if base_obj.get("stored_object_id") != target_obj.get("stored_object_id"):
+            replaced.append({
+                "logical_file_id": fid,
+                "previous_filename": base_obj.get("filename"),
+                "proposed_filename": target_obj.get("filename"),
+                "base_filename": base_obj.get("filename"),
+                "target_filename": target_obj.get("filename"),
+                "previous_size": base_obj.get("file_size"),
+                "proposed_size": target_obj.get("file_size"),
+                "base_size": base_obj.get("file_size"),
+                "target_size": target_obj.get("file_size"),
+                "previous_type": base_obj.get("file_type"),
+                "proposed_type": target_obj.get("file_type"),
+                "previous_checksum": base_obj.get("checksum_sha256"),
+                "proposed_checksum": target_obj.get("checksum_sha256"),
+                "base_checksum": base_obj.get("checksum_sha256"),
+                "target_checksum": target_obj.get("checksum_sha256"),
+            })
+        else:
+            unchanged.append({
+                "logical_file_id": fid,
+                "filename": target_obj.get("filename"),
+                "file_size": target_obj.get("file_size"),
+                "file_type": target_obj.get("file_type"),
+                "checksum_sha256": target_obj.get("checksum_sha256"),
+            })
+
+    return {
+        "added": added,
+        "replaced": replaced,
+        "removed": removed,
+        "unchanged": unchanged,
+    }
+
+
+def _build_classification_reasons(proposal, classification, file_diff, metadata_diff_items):
+    reasons = []
+
+    # 1. File removals (MAJOR)
+    for f in file_diff.get("removed", []):
+        fname = f.get("filename") or f.get("logical_file_id")
+        reasons.append(f"File removed: '{fname}' (forces MAJOR release per SemVer rules)")
+
+    # 2. File replacements
+    for f in file_diff.get("replaced", []):
+        prev_name = f.get("previous_filename") or f.get("base_filename") or "file"
+        if proposal.declared_change_type == ChangeType.PATCH:
+            reasons.append(f"File updated: '{prev_name}' (declared PATCH data fix preserves scientific schema)")
+        else:
+            reasons.append(f"File modified: '{prev_name}' (classified as MAJOR data modification)")
+
+    # 3. File additions (MINOR)
+    for f in file_diff.get("added", []):
+        fname = f.get("filename") or f.get("logical_file_id")
+        reasons.append(f"New file added: '{fname}' (requires MINOR release)")
+
+    # 4. Metadata changes
+    from apps.datasets.services.change_classification import _rank_metadata_change
+    for item in metadata_diff_items:
+        path = item.get("path")
+        c_type = item.get("change_type")
+        rank = _rank_metadata_change(path, item.get("previous"), item.get("proposed"))
+        rank_name = {0: "PATCH", 1: "MINOR", 2: "MAJOR"}.get(rank, "MINOR")
+        reasons.append(f"Metadata '{path}' was {c_type} ({rank_name})")
+
+    if not reasons:
+        reasons.append("No metadata or file changes detected between base release and proposal.")
+
+    return reasons
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def proposal_comparison_view(request, proposal_id):
+    proposal = get_object_or_404(
+        DatasetProposal.objects.select_related("dataset", "base_release", "submitted_by"),
+        pk=proposal_id,
+    )
+    profile = getattr(request.user, "profile", None)
+    is_admin = bool(request.user.is_superuser or request.user.is_staff or (profile and profile.has_role("admin")))
+    is_reviewer_or_admin = bool(is_admin or (profile and profile.has_role("reviewer")))
+    if proposal.status == DatasetProposal.Status.DRAFT:
+        can_view_draft = (
+            proposal.submitted_by_id == request.user.pk
+            or (not proposal.submitted_by_id and (proposal.dataset.is_owned_by(request.user) or is_admin))
+        )
+        if not can_view_draft:
+            return Response({"detail": "You cannot view this draft."}, status=403)
+    else:
+        if (
+            proposal.submitted_by_id != request.user.pk
+            and not proposal.dataset.is_owned_by(request.user)
+            and not is_reviewer_or_admin
+        ):
+            return Response({"detail": "You cannot view this proposal."}, status=403)
+
+    base = proposal.base_release
+    if not base:
+        base = proposal.dataset.published_release
+    if not base:
+        return Response({"detail": "Base release for this proposal could not be found."}, status=400)
+
+    after_snapshot = materialize_proposed_metadata(base.metadata_snapshot, proposal.proposed_metadata)
+    metadata_diff_items = _build_metadata_diff(base.metadata_snapshot, after_snapshot)
+
+    base_files = {}
+    for entry in base.files.select_related("stored_object").all():
+        base_files[str(entry.logical_file_id)] = {
+            "stored_object_id": str(entry.stored_object_id),
+            "filename": entry.stored_object.original_filename,
+            "file_size": entry.stored_object.file_size,
+            "file_type": entry.stored_object.file_type,
+            "checksum_sha256": entry.stored_object.checksum_sha256,
+        }
+
+    prop_files = {}
+    for entry in proposal.files.select_related("stored_object").all():
+        prop_files[str(entry.logical_file_id)] = {
+            "stored_object_id": str(entry.stored_object_id),
+            "filename": entry.stored_object.original_filename,
+            "file_size": entry.stored_object.file_size,
+            "file_type": entry.stored_object.file_type,
+            "checksum_sha256": entry.stored_object.checksum_sha256,
+        }
+
+    file_diff = _build_file_diff(base_files, prop_files)
+
+    try:
+        classification = classify_proposal(proposal)
+        min_change = classification.minimum_change_type
+        review_req = classification.review_required
+        bypass_reason = classification.review_bypass_reason
+    except ValueError:
+        min_change = ChangeType.PATCH
+        review_req = True
+        bypass_reason = ""
+
+    reasons = _build_classification_reasons(
+        proposal,
+        classification if 'classification' in locals() else None,
+        file_diff,
+        metadata_diff_items,
+    )
+
+    return Response({
+        "proposal_id": str(proposal.pk),
+        "dataset_id": str(proposal.dataset_id),
+        "dataset_title": proposal.dataset.title,
+        "base_release_id": str(base.pk),
+        "base_release_version": base.version,
+        "status": proposal.status,
+        "release_notes": proposal.release_notes or "",
+        "change_summary": proposal.change_summary or "",
+        "classification": {
+            "minimum_change_type": min_change,
+            "declared_change_type": proposal.declared_change_type,
+            "final_change_type": proposal.final_change_type,
+            "review_required": review_req,
+            "review_bypass_reason": bypass_reason,
+            "reasons": reasons,
+            "explanation": " ".join(reasons),
+        },
+        "metadata_diff": {
+            "has_changes": bool(metadata_diff_items),
+            "changed_count": len(metadata_diff_items),
+            "items": metadata_diff_items,
+        },
+        "file_diff": {
+            **file_diff,
+            "has_changes": bool(file_diff["added"] or file_diff["replaced"] or file_diff["removed"]),
+        },
+    })
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def release_compare_view(request, dataset_id):
+    dataset = get_object_or_404(Dataset, pk=dataset_id, is_active=True)
+    if not _can_read_dataset(request.user, dataset):
+        return Response({"detail": "Not found."}, status=404)
+
+    base_id = _parse_uuid(request.query_params.get("base"))
+    target_id = _parse_uuid(request.query_params.get("target"))
+    if not base_id or not target_id:
+        return Response(
+            {"detail": "Both 'base' and 'target' query parameters must be valid release UUIDs."},
+            status=400,
+        )
+
+    base_release = get_object_or_404(
+        DatasetRelease.objects.prefetch_related("files__stored_object"),
+        pk=base_id, dataset=dataset,
+        status__in=[DatasetRelease.Status.PUBLISHED, DatasetRelease.Status.WITHDRAWN],
+    )
+    target_release = get_object_or_404(
+        DatasetRelease.objects.prefetch_related("files__stored_object"),
+        pk=target_id, dataset=dataset,
+        status__in=[DatasetRelease.Status.PUBLISHED, DatasetRelease.Status.WITHDRAWN],
+    )
+
+    metadata_diff_items = _build_metadata_diff(
+        base_release.metadata_snapshot, target_release.metadata_snapshot
+    )
+
+    base_files = {}
+    for entry in base_release.files.select_related("stored_object").all():
+        base_files[str(entry.logical_file_id)] = {
+            "stored_object_id": str(entry.stored_object_id),
+            "filename": entry.stored_object.original_filename,
+            "file_size": entry.stored_object.file_size,
+            "file_type": entry.stored_object.file_type,
+            "checksum_sha256": entry.stored_object.checksum_sha256,
+        }
+
+    target_files = {}
+    for entry in target_release.files.select_related("stored_object").all():
+        target_files[str(entry.logical_file_id)] = {
+            "stored_object_id": str(entry.stored_object_id),
+            "filename": entry.stored_object.original_filename,
+            "file_size": entry.stored_object.file_size,
+            "file_type": entry.stored_object.file_type,
+            "checksum_sha256": entry.stored_object.checksum_sha256,
+        }
+
+    file_diff = _build_file_diff(base_files, target_files)
+
+    return Response({
+        "dataset_id": str(dataset.pk),
+        "dataset_title": dataset.title,
+        "base_release": {
+            "id": str(base_release.pk),
+            "version": base_release.version,
+            "status": base_release.status,
+            "published_at": base_release.published_at,
+        },
+        "target_release": {
+            "id": str(target_release.pk),
+            "version": target_release.version,
+            "status": target_release.status,
+            "published_at": target_release.published_at,
+            "change_type": target_release.change_type,
+            "change_summary": target_release.change_summary,
+        },
+        "metadata_diff": {
+            "has_changes": bool(metadata_diff_items),
+            "changed_count": len(metadata_diff_items),
+            "items": metadata_diff_items,
+        },
+        "file_diff": {
+            **file_diff,
+            "has_changes": bool(file_diff["added"] or file_diff["replaced"] or file_diff["removed"]),
+        },
+    })
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def withdraw_release_view(request, dataset_id, release_id):
+    dataset = get_object_or_404(Dataset, pk=dataset_id, is_active=True)
+    profile = getattr(request.user, "profile", None)
+    is_reviewer_or_admin = bool(profile and profile.has_role("reviewer", "admin"))
+    if not dataset.is_owned_by(request.user) and not is_reviewer_or_admin:
+        return Response(
+            {"detail": "Only the dataset owner, a reviewer, or an administrator may withdraw a release."},
+            status=403,
+        )
+
+    release = get_object_or_404(DatasetRelease, pk=release_id, dataset=dataset)
+    reason = request.data.get("reason", "")
+    if not isinstance(reason, str) or not reason.strip():
+        return Response({"detail": "A non-empty withdrawal reason is required."}, status=400)
+
+    try:
+        locked_release = withdraw_release(release, withdrawn_by=request.user, reason=reason.strip())
+    except ReleaseAlreadyWithdrawnError as exc:
+        return Response({"detail": str(exc)}, status=409)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=400)
+
+    return Response(_release_payload(locked_release), status=200)
+

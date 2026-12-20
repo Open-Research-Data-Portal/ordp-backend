@@ -8,7 +8,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql
     ports:
-      - "5432:5432"
+      - "5433:5432"
 
   django:
     build:
@@ -16,6 +16,9 @@ services:
       dockerfile: docker/django/Dockerfile
     env_file:
       - .env
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
     volumes:
       - .:/app
     ports:

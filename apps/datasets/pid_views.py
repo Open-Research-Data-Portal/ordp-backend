@@ -1,6 +1,8 @@
 
 """Provider-independent ORDP PID lookup, JSON resolver and relationship API."""
 
+from urllib.parse import unquote
+
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
 
@@ -19,7 +21,7 @@ from apps.datasets.permissions import can_access_private_dataset
 
 def _can_read(user, dataset):
     """Return whether the requester may discover this dataset and its releases."""
-    if not dataset.is_active or dataset.status != Dataset.Status.PUBLISHED:
+    if not dataset.is_active or dataset.status not in (Dataset.Status.PUBLISHED, Dataset.Status.WITHDRAWN):
         return False
 
     authenticated = bool(user and user.is_authenticated)
@@ -211,20 +213,89 @@ def resource_relationships(request, dataset_id):
 @permission_classes([AllowAny])
 def resolve_pid(request, pid):
     """
-    Resolve an ORDP PID to JSON.
+    Resolve an ORDP PID to JSON, or redirect web browsers to the dataset view.
 
-    Both /id/{pid}/ and /api/datasets/id/{pid}/ use this view.
-    No HTML template or frontend application is required.
+    Supports:
+      - Canonical ORDP PIDs (e.g., 'ORDP-DS-10001', 'ORDP-REL-10001.v1.0.0')
+      - Registered DOIs (e.g., '10.99999/ordp-ds-10001', '10.99999/ordp-rel-10001.v1.0.0')
+      - Case-insensitive lookups (e.g., 'ordp-ds-10001')
+      - Short accession lookups (e.g., '10001' -> 'ORDP-DS-10001')
+      - Resource UUID lookups (resolves dataset or release by its primary key)
     """
-    identifier = get_object_or_404(
-        ResourceIdentifier.objects.select_related(
+    stripped = unquote(pid or "").strip().strip("/")
+    identifier = ResourceIdentifier.objects.select_related(
+        "dataset",
+        "release",
+        "release__dataset",
+    ).filter(
+        scheme=ResourceIdentifier.Scheme.ORDP,
+        identifier_value__iexact=stripped,
+    ).first()
+
+    if identifier is None:
+        # Check if pid was provided without the 'ORDP-DS-' or 'ORDP-REL-' prefix
+        identifier = ResourceIdentifier.objects.select_related(
             "dataset",
             "release",
             "release__dataset",
-        ),
-        scheme=ResourceIdentifier.Scheme.ORDP,
-        identifier_value=pid,
-    )
+        ).filter(
+            scheme=ResourceIdentifier.Scheme.ORDP,
+            identifier_value__iexact=f"ORDP-DS-{stripped}",
+        ).first()
+
+    if identifier is None:
+        # Resolve registered DOIs (never pending, failed, or unregistered DOIs).
+        doi_lookup = stripped
+        for prefix_to_strip in (
+            "https://doi.org/",
+            "http://doi.org/",
+            "https://handle.test.datacite.org/",
+            "http://handle.test.datacite.org/",
+            "doi:",
+        ):
+            if doi_lookup.lower().startswith(prefix_to_strip):
+                doi_lookup = doi_lookup[len(prefix_to_strip):].strip("/")
+                break
+        if doi_lookup:
+            identifier = ResourceIdentifier.objects.select_related(
+                "dataset",
+                "release",
+                "release__dataset",
+            ).filter(
+                scheme=ResourceIdentifier.Scheme.DOI,
+                registration_status=ResourceIdentifier.RegistrationStatus.REGISTERED,
+                identifier_value__iexact=doi_lookup,
+            ).first()
+
+    if identifier is None:
+        # Check if pid is a UUID targeting a dataset or release
+        import uuid as _uuid
+        try:
+            val_uuid = _uuid.UUID(stripped)
+            identifier = ResourceIdentifier.objects.select_related(
+                "dataset",
+                "release",
+                "release__dataset",
+            ).filter(
+                scheme=ResourceIdentifier.Scheme.ORDP,
+                role=ResourceIdentifier.Role.CONCEPT,
+                dataset_id=val_uuid,
+            ).first()
+            if not identifier:
+                identifier = ResourceIdentifier.objects.select_related(
+                    "dataset",
+                    "release",
+                    "release__dataset",
+                ).filter(
+                    scheme=ResourceIdentifier.Scheme.ORDP,
+                    role=ResourceIdentifier.Role.VERSION,
+                    release_id=val_uuid,
+                ).first()
+        except (ValueError, TypeError, AttributeError):
+            pass
+
+    if identifier is None:
+        return Response({"detail": "Not found."}, status=404)
 
     if identifier.role == ResourceIdentifier.Role.CONCEPT:
         dataset = identifier.dataset
@@ -237,6 +308,22 @@ def resolve_pid(request, pid):
 
     if not _can_read(request.user, dataset):
         return Response({"detail": "Not found."}, status=404)
+
+    # Content negotiation: if request is from a browser navigating directly to /id/<pid>/,
+    # redirect to the frontend dataset or release view instead of raw JSON text.
+    accept = request.headers.get("Accept", "").lower()
+    prefers_html = "text/html" in accept and not request.path.startswith("/api/")
+    if prefers_html:
+        from django.conf import settings
+        from django.http import HttpResponseRedirect
+        frontend_base = (
+            getattr(settings, "ORDP_FRONTEND_BASE_URL", "")
+            or getattr(settings, "FRONTEND_URL", "")
+            or "http://localhost:5173"
+        ).rstrip("/")
+        if identifier.role == ResourceIdentifier.Role.VERSION and identifier.release:
+            return HttpResponseRedirect(f"{frontend_base}/datasets/{dataset.pk}/releases/{identifier.release.pk}")
+        return HttpResponseRedirect(f"{frontend_base}/datasets/{dataset.pk}")
 
     # Concept PID: dataset metadata and published release history.
     if identifier.role == ResourceIdentifier.Role.CONCEPT:
@@ -353,8 +440,9 @@ def resolve_pid(request, pid):
             "release_files": _release_file_data(release, dataset),
         }
 
+    data["target_type"] = data["resource_type"]
     data["canonical_pid_url"] = _resolver_url(identifier)
+    data["landing_page_url"] = _resolver_url(identifier)
 
-    # Backend-only contract: always return JSON. The frontend is responsible
-    # for displaying the dataset/release landing page.
+    # Backend-only contract: always return JSON when not redirected.
     return Response(data)
