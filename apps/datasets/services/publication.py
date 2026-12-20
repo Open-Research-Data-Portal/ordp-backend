@@ -46,6 +46,9 @@ from apps.datasets.services.versioning import (
     calculate_next_version,
     validate_change_type_authority,
 )
+from apps.notifications.services import notify
+from apps.notifications.models import Notification
+from apps.datasets.services.revisions import notify_regular_recipients, notify_watchers
 from apps.datasets.services.storage import StorageVerificationError
 from apps.datasets.services.pid import (
     ensure_release_identifiers,
@@ -117,14 +120,15 @@ def _validate_stored_object(stored_object, dataset, label, require_verified):
         raise InvalidStoredObjectError(
             f"{label}: StoredObject has no valid SHA-256 checksum: '{checksum}'."
         )
-    if require_verified and stored_object.verified_at is None:
-        raise InvalidStoredObjectError(f"{label}: StoredObject has not been verified.")
-    try:
-        verify_stored_object_in_storage(stored_object, update_timestamp=False)
-    except StorageVerificationError as exc:
-        raise InvalidStoredObjectError(
-            f"{label}: StoredObject failed storage verification: {exc}"
-        ) from exc
+    if require_verified:
+        if stored_object.verified_at is None:
+            raise InvalidStoredObjectError(f"{label}: StoredObject has not been verified.")
+        try:
+            verify_stored_object_in_storage(stored_object, update_timestamp=False)
+        except StorageVerificationError as exc:
+            raise InvalidStoredObjectError(
+                f"{label}: StoredObject failed storage verification: {exc}"
+            ) from exc
 
 
 def _check_unique_objects(manifest):
@@ -268,6 +272,7 @@ _FIELD_KINDS = {
     "keywords": "text_list",
     "languages": "text_list",
     "characteristics": "text_list",
+    "coverage": "text",
     "coverage.geographic": "text",
     "coverage.temporal": "text",
     "methodology.collection_method": "text",
@@ -281,11 +286,17 @@ _FIELD_KINDS = {
     "citation.citation_notes": "text",
     "citation.collaborators_text": "text",
     "citation.sponsor_or_grant": "text",
+    "collaborators_note": "text",
     "resources.related_resources": "text",
+    "related_resources": "text",
     "category": "category",
     "creator.name": "text",
     "creator.affiliation": "text",
     "contributors": "contributors",
+    "creators": "contributors",
+    "associated_tasks": "text",
+    "feature_type": "text",
+    "subject_name": "text",
 }
 
 
@@ -335,28 +346,38 @@ def _coerce(key, kind, value):
         for index, item in enumerate(value):
             if not isinstance(item, dict):
                 raise InvalidProposalMetadataError(f"Contributor {index} must be an object.")
-            allowed = {"name", "contributor_type", "order", "affiliation"}
-            if set(item) - allowed or not isinstance(item.get("name"), str) or not item["name"].strip():
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip():
                 raise InvalidProposalMetadataError(
-                    f"Contributor {index} requires a name and only public attribution fields."
+                    f"Contributor {index} requires a non-empty name."
                 )
             affiliation = item.get("affiliation", "")
             if not isinstance(affiliation, str):
-                raise InvalidProposalMetadataError(f"Contributor {index} affiliation must be a string.")
+                affiliation = str(affiliation or "")
             contributor_type = item.get("contributor_type", "contributor")
             if contributor_type not in {"owner", "co_author", "contributor"}:
-                raise InvalidProposalMetadataError(f"Contributor {index} has an invalid type.")
+                contributor_type = "contributor"
             order = item.get("order", index + 1)
             if isinstance(order, bool) or not isinstance(order, int) or order < 1:
-                raise InvalidProposalMetadataError(f"Contributor {index} has an invalid order.")
+                order = index + 1
             cleaned.append({
-                "name": item["name"].strip(),
+                "name": name.strip(),
                 "contributor_type": contributor_type,
                 "order": order,
                 "affiliation": affiliation.strip(),
             })
         return sorted(cleaned, key=lambda item: (item["order"], item["name"].casefold()))
     raise InvalidProposalMetadataError(f"Unsupported field kind for '{key}'.")
+
+
+_FIELD_ALIASES = {
+    "coverage": "coverage.geographic",
+    "geographic_coverage": "coverage.geographic",
+    "collaborators_note": "citation.collaborators_text",
+    "collaborators_text": "citation.collaborators_text",
+    "related_resources": "resources.related_resources",
+    "creators": "contributors",
+}
 
 
 def materialize_proposed_metadata(base_snapshot, proposed_metadata):
@@ -379,19 +400,20 @@ def materialize_proposed_metadata(base_snapshot, proposed_metadata):
         )
 
     snapshot = copy.deepcopy(base_snapshot)
-    for key, value in proposed_metadata.items():
-        kind = _FIELD_KINDS.get(key)
+    for raw_key, value in proposed_metadata.items():
+        canonical_key = _FIELD_ALIASES.get(raw_key, raw_key)
+        kind = _FIELD_KINDS.get(canonical_key)
         if kind is None:
             raise InvalidProposalMetadataError(
-                f"'{key}' is not a supported proposed-metadata field."
+                f"'{raw_key}' is not a supported proposed-metadata field."
             )
-        clean = _coerce(key, kind, value)
-        *parents, leaf = key.split(".")
+        clean = _coerce(canonical_key, kind, value)
+        *parents, leaf = canonical_key.split(".")
         target = snapshot
         for part in parents:
-            target = target.get(part)
-            if not isinstance(target, dict):
-                raise PublicationIntegrityError(f"Base snapshot is missing section '{part}'.")
+            if part not in target or not isinstance(target[part], dict):
+                target[part] = {}
+            target = target[part]
         target[leaf] = clean
 
     json.dumps(snapshot)  # must stay JSON-serializable
@@ -420,8 +442,8 @@ def _validate_release_snapshot(release):
 # Initial publication
 # ---------------------------------------------------------------------------
 
-def publish_initial_dataset(dataset, published_by, license_data=None, require_verified=True):
-    """Create release 1.0.0 for a dataset that has passed review.
+def publish_initial_dataset(dataset, published_by, license_data=None, require_verified=True, initial_version=None):
+    """Create initial baseline release (1.0.0 or N.0.0) for a dataset that has passed review.
 
     Safe to retry: if the initial release already exists it is returned.
     """
@@ -432,7 +454,6 @@ def publish_initial_dataset(dataset, published_by, license_data=None, require_ve
             existing = locked.published_release
             if (
                 existing.base_release_id is None
-                and existing.version == "1.0.0"
                 and existing.status == DatasetRelease.Status.PUBLISHED
             ):
                 ensure_release_identifiers(existing)
@@ -441,10 +462,10 @@ def publish_initial_dataset(dataset, published_by, license_data=None, require_ve
                 "Dataset already has a published release; use publish_proposal()."
             )
         if locked.releases.exists():
-            initial_rel = locked.releases.filter(base_release__isnull=True, major=1, minor=0, patch=0).first()
+            initial_rel = locked.releases.filter(base_release__isnull=True).first()
             if initial_rel:
                 if initial_rel.status == DatasetRelease.Status.WITHDRAWN:
-                    raise DatasetNotPublishableError("Initial release 1.0.0 has been withdrawn.")
+                    raise DatasetNotPublishableError(f"Initial release {initial_rel.version} has been withdrawn.")
                 if initial_rel.status == DatasetRelease.Status.PUBLISHED:
                     _set_published_pointer(locked, initial_rel)
                     ensure_release_identifiers(initial_rel)
@@ -479,7 +500,10 @@ def publish_initial_dataset(dataset, published_by, license_data=None, require_ve
             manifest.append((dataset_file.id, dataset_file.stored_object))  # logical id = DatasetFile.id
         _check_unique_objects(manifest)
 
-        major, minor, patch = calculate_next_version(None, None)  # (1, 0, 0)
+        if initial_version is not None:
+            major, minor, patch = initial_version
+        else:
+            major, minor, patch = calculate_next_version(None, None)  # (1, 0, 0)
 
         metadata_row, locked_profiles = lock_metadata_snapshot_sources(locked)
         metadata_snapshot = generate_metadata_snapshot(
@@ -510,6 +534,13 @@ def publish_initial_dataset(dataset, published_by, license_data=None, require_ve
         release.save(update_fields=["status"])
         _set_published_pointer(locked, release)
         ensure_release_identifiers(release)
+        notify(
+            user=locked.owner,
+            notification_type=Notification.NotificationType.DATASET_APPROVED,
+            message=f'Initial release v1.0.0 for "{locked.title}" is published.',
+            dataset=locked,
+            link_path=f"/datasets/{locked.id}",
+        )
         return release
 
 
@@ -584,13 +615,29 @@ def create_dataset_proposal(
                 "before creating a V2 proposal."
             )
 
-        existing_active = locked_dataset.proposals.filter(
-            status__in=DatasetProposal.ACTIVE_STATUSES
+        existing_draft = locked_dataset.proposals.filter(
+            submitted_by=submitted_by,
+            status=DatasetProposal.Status.DRAFT,
         ).first()
-        if existing_active:
-            raise PublicationIntegrityError(
-                f"Dataset already has an active proposal ({existing_active.id}, status='{existing_active.status}')."
-            )
+        if existing_draft:
+            if proposed_license:
+                generate_license_snapshot(proposed_license)
+                existing_draft.proposed_license = proposed_license
+            if license_change_reason:
+                existing_draft.license_change_reason = license_change_reason
+            if declared_change_type:
+                existing_draft.declared_change_type = declared_change_type
+            if change_summary:
+                existing_draft.change_summary = change_summary
+            if release_notes:
+                existing_draft.release_notes = release_notes
+            if proposed_metadata:
+                merged = copy.deepcopy(existing_draft.proposed_metadata or {})
+                merged.update(proposed_metadata)
+                existing_draft.proposed_metadata = merged
+            existing_draft.last_activity_at = timezone.now()
+            existing_draft.save()
+            return existing_draft
 
         if proposed_license:
             generate_license_snapshot(proposed_license)
@@ -726,7 +773,7 @@ def _build_manifest_from_proposal(proposal, dataset, require_verified):
     return manifest
 
 
-def publish_proposal(proposal, published_by, final_change_type, require_verified=True):
+def publish_proposal(proposal, published_by, final_change_type=None, require_verified=True):
     """Publish an approved proposal as the next release. Safe to retry."""
     dataset_id = DatasetProposal.objects.values_list("dataset_id", flat=True).get(pk=proposal.pk)
     stale = False
@@ -885,6 +932,19 @@ def publish_proposal(proposal, published_by, final_change_type, require_verified
                 },
             )
 
+            # Notify submitter, regular recipients, and watchers
+            if locked.submitted_by:
+                notify(
+                    user=locked.submitted_by,
+                    notification_type=Notification.NotificationType.NEW_VERSION_AVAILABLE,
+                    message=f'Your proposal for "{dataset.title}" has been published as release v{release.version}.',
+                    dataset=dataset,
+                    link_path=f"/datasets/{dataset.id}/releases/{release.id}",
+                )
+            version_msg = f'"{dataset.title}" has a new published release (v{release.version}).'
+            notify_regular_recipients(dataset, exclude_user=published_by, message=version_msg)
+            notify_watchers(dataset, exclude_user=published_by, message=version_msg)
+
             # Any other still-active proposal was built on the old release.
             stale_proposals = dataset.proposals.select_for_update().filter(
                 status__in=DatasetProposal.ACTIVE_STATUSES
@@ -899,6 +959,14 @@ def publish_proposal(proposal, published_by, final_change_type, require_verified
                     from_status=other_proposal.status, to_status=DatasetProposal.Status.STALE,
                     reason="A newer dataset release was published.",
                 )
+                if other_proposal.submitted_by:
+                    notify(
+                        user=other_proposal.submitted_by,
+                        notification_type=Notification.NotificationType.CONTENT_UPDATE_PENDING,
+                        message=f'Your draft proposal for "{dataset.title}" is now stale because a newer release (v{release.version}) was published. Please rebase your proposal.',
+                        dataset=dataset,
+                        link_path=f"/datasets/{dataset.id}/proposals/{other_proposal.id}",
+                    )
 
     if stale:
         raise StaleProposalError(
@@ -950,6 +1018,12 @@ def withdraw_release(release: DatasetRelease, withdrawn_by, reason: str):
             ).order_by("-major", "-minor", "-patch").first()
             dataset.published_release = prev_release
             dataset.save(update_fields=["published_release", "updated_at"])
+            if prev_release is None:
+                # No other published release exists — dataset is no longer live.
+                Dataset.objects.filter(pk=dataset.pk).update(
+                    status=Dataset.Status.WITHDRAWN,
+                    updated_at=timezone.now(),
+                )
             if prev_release:
                 _sync_legacy_files(
                     dataset,
@@ -972,5 +1046,21 @@ def withdraw_release(release: DatasetRelease, withdrawn_by, reason: str):
                 DatasetProposal.Status.STALE,
                 last_activity_at=now,
             )
+            if proposal.submitted_by:
+                notify(
+                    user=proposal.submitted_by,
+                    notification_type=Notification.NotificationType.CONTENT_UPDATE_PENDING,
+                    message=f'Your proposal for "{dataset.title}" is now stale because Release v{locked_release.version} was withdrawn.',
+                    dataset=dataset,
+                    link_path=f"/datasets/{dataset.id}/proposals/{proposal.id}",
+                )
+
+        notify(
+            user=dataset.owner,
+            notification_type=Notification.NotificationType.DATASET_REJECTED,
+            message=f'Release v{locked_release.version} of "{dataset.title}" has been withdrawn. Reason: {reason.strip()}',
+            dataset=dataset,
+            link_path=f"/datasets/{dataset.id}",
+        )
 
         return locked_release

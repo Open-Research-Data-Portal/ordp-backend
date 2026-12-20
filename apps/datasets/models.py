@@ -45,6 +45,7 @@ class Dataset(models.Model):
         CHANGES_REQUESTED = "changes_requested", "Changes Requested"
         PUBLISHED = "published", "Published"
         REJECTED = "rejected", "Rejected"
+        WITHDRAWN = "withdrawn", "Withdrawn"
 
     Status.APPROVED = Status.PUBLISHED
 
@@ -57,7 +58,12 @@ class Dataset(models.Model):
 
     @property
     def persistent_identifier(self):
-         return f"ordp:{self.pk}" if self.pk else None
+        if not self.pk:
+            return None
+        ordp_id = self.resource_identifiers.filter(scheme="ordp", role="concept").values_list("identifier_value", flat=True).first()
+        if ordp_id:
+            return ordp_id
+        return f"ordp:{self.pk}"
 
     @property
     def current_version(self):
@@ -688,6 +694,9 @@ class DatasetRelease(models.Model):
     def persistent_identifier(self):
         if not self.pk or not self.dataset_id:
             return None
+        ordp_id = self.resource_identifiers.filter(scheme="ordp", role="version").values_list("identifier_value", flat=True).first()
+        if ordp_id:
+            return ordp_id
         return f"ordp:{self.dataset_id}:v{self.version}"
 
     def __str__(self):
@@ -853,10 +862,12 @@ class DatasetProposalQuerySet(models.QuerySet):
             elif new_status in {DatasetProposal.Status.APPROVED, DatasetProposal.Status.REJECTED}:
                 from apps.accounts.models import UserRole
 
+                is_tie_breaker = updates.pop("is_tie_breaker", False)
                 reviewer_count = UserRole.objects.filter(role="reviewer").values(
                     "profile_id"
                 ).distinct().count()
-                quorum = min(3, reviewer_count) or 1
+                configured_quorum = getattr(settings, "ORDP_REVIEWER_QUORUM", 3)
+                quorum = min(configured_quorum, reviewer_count) or 1
                 votes = proposal.votes.filter(
                     reviewer__profile__roles__role="reviewer"
                 )
@@ -864,10 +875,11 @@ class DatasetProposalQuerySet(models.QuerySet):
                 rejections = votes.filter(vote=DatasetProposalVote.Vote.REJECT).count()
                 if approvals + rejections < quorum:
                     raise RuntimeError("Proposal reviewer quorum has not been reached.")
-                if new_status == DatasetProposal.Status.APPROVED and approvals <= rejections:
-                    raise RuntimeError("Proposal approval requires a reviewer majority.")
-                if new_status == DatasetProposal.Status.REJECTED and rejections <= approvals:
-                    raise RuntimeError("Proposal rejection requires a reviewer majority.")
+                if not is_tie_breaker:
+                    if new_status == DatasetProposal.Status.APPROVED and approvals <= rejections:
+                        raise RuntimeError("Proposal approval requires a reviewer majority.")
+                    if new_status == DatasetProposal.Status.REJECTED and rejections <= approvals:
+                        raise RuntimeError("Proposal rejection requires a reviewer majority.")
 
             if new_status == DatasetProposal.Status.DRAFT and proposal.status == DatasetProposal.Status.CHANGES_REQUESTED:
                 if updates.get("submitted_at", None) is not None or updates.get("decided_at", None) is not None:
@@ -956,6 +968,8 @@ class DatasetProposal(models.Model):
     decided_at = models.DateTimeField(null=True, blank=True)
     published_at = models.DateTimeField(null=True, blank=True)
 
+    DRAFT_STATUSES = ("draft",)
+    SUBMITTED_ACTIVE_STATUSES = ("pending_review", "changes_requested", "approved")
     ACTIVE_STATUSES = ("draft", "pending_review", "changes_requested", "approved")
 
     objects = models.Manager.from_queryset(DatasetProposalQuerySet)()
@@ -965,9 +979,14 @@ class DatasetProposal(models.Model):
         indexes = [models.Index(fields=["dataset", "status"])]
         constraints = [
             models.UniqueConstraint(
+                fields=["dataset", "submitted_by"],
+                condition=models.Q(status="draft"),
+                name="one_draft_per_user_per_dataset",
+            ),
+            models.UniqueConstraint(
                 fields=["dataset"],
-                condition=models.Q(status__in=["draft", "pending_review", "changes_requested", "approved"]),
-                name="one_active_proposal_per_dataset",
+                condition=models.Q(status__in=["pending_review", "changes_requested", "approved"]),
+                name="one_submitted_active_proposal_per_dataset",
             ),
         ]
 
@@ -1192,6 +1211,8 @@ class DatasetProposalActivity(models.Model):
         PUBLISHED = "published", "Published"
         CANCELLED = "cancelled", "Cancelled"
         STALE = "stale", "Marked stale"
+        TIE_DETECTED = "tie_detected", "Tie detected"
+        TIE_RESOLVED = "tie_resolved", "Tie resolved"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     proposal = models.ForeignKey(DatasetProposal, on_delete=models.PROTECT, related_name="activity")
@@ -1360,7 +1381,10 @@ class ResourceIdentifier(models.Model):
             and self.registration_status == self.RegistrationStatus.REGISTERED
             and self.identifier_value
         ):
-            return f"https://doi.org/{self.identifier_value}"
+            base_url = getattr(settings, "ORDP_DOI_RESOLVER_BASE_URL", "https://doi.org").strip().rstrip("/")
+            if not base_url:
+                base_url = "https://doi.org"
+            return f"{base_url}/{self.identifier_value}"
         return None
 
     def clean(self):

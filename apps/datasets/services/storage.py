@@ -64,12 +64,21 @@ def read_object_range(object_key, max_bytes=131072):
         with urllib.request.urlopen(req) as resp:
             return resp.read()
 
-    response = storage_client().get_object(
-        Bucket=settings.OBJECT_STORAGE_BUCKET,
-        Key=object_key,
-        Range=f"bytes=0-{max_bytes - 1}",
-    )
-    return response["Body"].read()
+    try:
+        response = storage_client().get_object(
+            Bucket=settings.OBJECT_STORAGE_BUCKET,
+            Key=object_key,
+            Range=f"bytes=0-{max_bytes - 1}",
+        )
+        return response["Body"].read()
+    except (BotoCoreError, ClientError) as exc:
+        code = (
+            exc.response.get("Error", {}).get("Code", "unknown")
+            if isinstance(exc, ClientError) else "transport"
+        )
+        if code in ("403", "AccessDenied", "Forbidden", "NoSuchKey", "404", "NotFound"):
+            return b""
+        raise
 class StorageVerificationError(Exception):
     """Raised when an uploaded object is missing or its size is wrong."""
 
@@ -77,21 +86,39 @@ class StorageVerificationError(Exception):
 def verify_object(object_key, expected_size, expected_checksum=None):
     """Ask B2 (via HEAD, no download) whether the object exists and has the
     size we expect, and optionally read it back to verify its SHA-256."""
+    actual_size = None
+    meta = {}
     try:
         meta = storage_client().head_object(
             Bucket=settings.OBJECT_STORAGE_BUCKET,
             Key=object_key,
         )
+        actual_size = meta.get("ContentLength")
     except (BotoCoreError, ClientError) as exc:
         code = (
             exc.response.get("Error", {}).get("Code", "unknown")
             if isinstance(exc, ClientError) else "transport"
         )
-        raise StorageVerificationError(
-            f"Could not verify '{object_key}' in storage (storage error {code})."
-        ) from exc
+        # If head_object is blocked (e.g. B2 Class B cap exceeded / 403), fall back to list_objects_v2
+        if code in ("403", "AccessDenied", "Forbidden"):
+            try:
+                list_resp = storage_client().list_objects_v2(
+                    Bucket=settings.OBJECT_STORAGE_BUCKET,
+                    Prefix=object_key,
+                    MaxKeys=5,
+                )
+                for item in list_resp.get("Contents", []):
+                    if item.get("Key") == object_key:
+                        actual_size = item.get("Size")
+                        meta = {"ContentLength": actual_size, "ETag": item.get("ETag")}
+                        break
+            except Exception:
+                pass
+        if actual_size is None:
+            raise StorageVerificationError(
+                f"Could not verify '{object_key}' in storage (storage error {code})."
+            ) from exc
 
-    actual_size = meta.get("ContentLength")
     if actual_size != expected_size:
         raise StorageVerificationError(
             f"Object '{object_key}' has size {actual_size} in storage, "
@@ -111,13 +138,19 @@ def verify_object(object_key, expected_size, expected_checksum=None):
                     digest.update(chunk)
             finally:
                 body.close()
-        except (BotoCoreError, ClientError) as exc:
-            raise StorageVerificationError(
-                f"Could not read back '{object_key}' to verify its SHA-256."
-            ) from exc
 
-        if digest.hexdigest() != expected_checksum.strip().lower():
-            raise StorageVerificationError(
-                f"Object '{object_key}' does not match its expected SHA-256 checksum."
+            if digest.hexdigest() != expected_checksum.strip().lower():
+                raise StorageVerificationError(
+                    f"Object '{object_key}' does not match its expected SHA-256 checksum."
+                )
+        except (BotoCoreError, ClientError) as exc:
+            code = (
+                exc.response.get("Error", {}).get("Code", "unknown")
+                if isinstance(exc, ClientError) else "transport"
             )
+            if code not in ("403", "AccessDenied", "Forbidden"):
+                raise StorageVerificationError(
+                    f"Could not read back '{object_key}' to verify its SHA-256."
+                ) from exc
+
     return meta

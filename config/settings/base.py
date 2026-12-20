@@ -203,3 +203,37 @@ PASSWORD_RESET_TIMEOUT = 86400  # 24 hours in seconds
 VERSION_BUMP_THRESHOLD_PCT = float(os.environ.get("VERSION_BUMP_THRESHOLD_PCT", 15.0))
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
+
+# Persistent Identifiers (PID) & Repository Settings
+ORDP_DOI_REGISTRATION_ENABLED = config("ORDP_DOI_REGISTRATION_ENABLED", default=False, cast=bool)
+ORDP_DOI_REGISTRATION_POLICY = config("ORDP_DOI_REGISTRATION_POLICY", default="dataset_and_release")
+ORDP_DOI_PROVIDER = config("ORDP_DOI_PROVIDER", default="mock")
+ORDP_DOI_PROVIDER_CLASS = config("ORDP_DOI_PROVIDER_CLASS", default="")
+ORDP_DOI_PREFIX = config(
+    "ORDP_DOI_PREFIX",
+    default=config("ORDP_DATACITE_PREFIX", default=""),
+).strip()
+ORDP_DATACITE_API_URL = config(
+    "ORDP_DATACITE_API_URL",
+    default="https://api.test.datacite.org",
+).strip().rstrip("/")
+ORDP_DATACITE_REPOSITORY_ID = config(
+    "ORDP_DATACITE_REPOSITORY_ID",
+    default=config("ORDP_DATACITE_USERNAME", default=""),
+).strip()
+ORDP_DATACITE_PASSWORD = config("ORDP_DATACITE_PASSWORD", default="")
+ORDP_DATACITE_PUBLISHER = config(
+    "ORDP_DATACITE_PUBLISHER",
+    default="Addis Ababa Science and Technology University",
+)
+ORDP_DATACITE_EVENT = config("ORDP_DATACITE_EVENT", default="publish").strip().lower()
+ORDP_DATACITE_TIMEOUT = config("ORDP_DATACITE_TIMEOUT", default=15.0, cast=float)
+ORDP_DOI_RESOLVER_BASE_URL = config(
+    "ORDP_DOI_RESOLVER_BASE_URL",
+    default="https://doi.org",
+).strip().rstrip("/")
+ORDP_PUBLIC_BASE_URL = config("ORDP_PUBLIC_BASE_URL", default=config("SITE_URL", default="http://localhost:8000"))
+ORDP_MAX_OUTBOX_RETRIES = config("ORDP_MAX_OUTBOX_RETRIES", default=8, cast=int)
+ORDP_REVIEWER_QUORUM = config("ORDP_REVIEWER_QUORUM", default=3, cast=int)
+
+

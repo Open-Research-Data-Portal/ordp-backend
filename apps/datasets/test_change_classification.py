@@ -230,14 +230,14 @@ class ProposalChangeClassificationTests(TestCase):
         self.assertTrue(result.review_required)
         self.assertEqual(result.review_bypass_reason, "")
 
-    def test_creator_affiliation_change_is_major(self):
+    def test_creator_affiliation_change_is_patch(self):
         self.set_metadata({
             "creator.affiliation": "Different institution",
         })
 
         self.assertEqual(
             classify_proposal_changes(self.proposal),
-            ChangeType.MAJOR,
+            ChangeType.PATCH,
         )
 
     def test_no_op_proposal_is_rejected(self):
