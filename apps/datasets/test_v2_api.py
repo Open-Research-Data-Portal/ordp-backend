@@ -236,12 +236,14 @@ class DatasetIdentifierVisibilityAPITests(APITestCase):
         self.assertEqual(response.status_code, 200)
 
     def test_authorized_share_collaborator_can_read_restricted_identifiers(self):
-        from apps.sharing.models import SharePermission
+        from apps.access_control.models import UserPermissionGrant
         collaborator = make_user("identifier-shared", "identifier-shared@aastu.edu.et")
-        SharePermission.objects.create(
-            dataset=self.dataset, shared_with_user=collaborator,
-            access_type=SharePermission.AccessType.VIEW,
-            status=SharePermission.Status.ACTIVE,
+        UserPermissionGrant.objects.create(
+            user=collaborator,
+            permission_id="dataset.view",
+            resource_type="dataset",
+            resource_id=self.dataset.id,
+            granted_by=self.owner,
         )
         self.client.force_authenticate(collaborator)
         response = self.client.get(f"/api/datasets/{self.dataset.pk}/identifiers/")
